@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 
 	"open-cluster-management.io/ocm/pkg/features"
 	"open-cluster-management.io/ocm/pkg/registration/helpers"
+	"open-cluster-management.io/ocm/pkg/registration/hub/spiffe"
 )
 
 var (
@@ -47,6 +49,8 @@ func (r *ManagedClusterWebhook) Default(ctx context.Context, managedCluster *clu
 		return err
 	}
 
+	addSPIFFERevocationFinalizer(managedCluster, oldManagedCluster)
+
 	// Set default clusterset label if:
 	// 1. the managedCluster is not being deleted
 	// 2. the DefaultClusterSet feature is enabled
@@ -63,6 +67,28 @@ func (r *ManagedClusterWebhook) Default(ctx context.Context, managedCluster *clu
 		}
 	}
 	return nil
+}
+
+// addSPIFFERevocationFinalizer adds the spiffe-revocation finalizer in the write that pins a
+// cluster to a trust domain, as the gRPC server does for the clusters its agents create. So a
+// cluster an admin pins and deletes a moment later, or while the registration controller is
+// down, still leaves a deletion record. The finalizer follows the SPIFFERegistration feature
+// gate, and stays when the pin is removed later.
+func addSPIFFERevocationFinalizer(cluster, old *clusterv1.ManagedCluster) {
+	if !features.HubMutableFeatureGate.Enabled(ocmfeature.SPIFFERegistration) || !cluster.DeletionTimestamp.IsZero() {
+		return
+	}
+	if _, pinned := cluster.Annotations[clusterv1.SPIFFETrustDomainAnnotationKey]; !pinned {
+		return
+	}
+	if old != nil {
+		if _, wasPinned := old.Annotations[clusterv1.SPIFFETrustDomainAnnotationKey]; wasPinned {
+			return
+		}
+	}
+	if !slices.Contains(cluster.Finalizers, spiffe.RevocationFinalizer) {
+		cluster.Finalizers = append(cluster.Finalizers, spiffe.RevocationFinalizer)
+	}
 }
 
 // processTaints set cluster taints
