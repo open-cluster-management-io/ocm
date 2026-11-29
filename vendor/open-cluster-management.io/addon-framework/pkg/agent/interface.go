@@ -163,6 +163,27 @@ type RegistrationOption struct {
 	// The returned byte array shall be a valid non-nil PEM encoded x509 certificate.
 	// +optional
 	CSRSign CSRSignerFunc
+
+	// SPIFFESupported says whether the add-on's agent is built for the spiffe registration driver:
+	// it gets its own SVID from the Workload API and reads the <addon>-spiffe ConfigMap instead of a
+	// hub kubeconfig (see pkg/spiffeclient). The framework sets the
+	// addon.open-cluster-management.io/spiffe-supported annotation on each ManagedClusterAddOn to
+	// match, and on a spiffe cluster adapts the agent's workloads. An add-on that doesn't declare
+	// support doesn't run on a spiffe cluster, and its ManagedClusterAddOn says so with
+	// SPIFFEConfigApplied=False, reason AddOnNotSPIFFEReady. Use AlwaysSPIFFESupported for an add-on
+	// whose agent always supports it. Nil leaves the annotation as it is.
+	// +optional
+	SPIFFESupported SPIFFESupportedFunc
+}
+
+// SPIFFESupportedFunc says whether the add-on's agent on cluster is built for the spiffe driver.
+type SPIFFESupportedFunc func(ctx context.Context, cluster *clusterv1.ManagedCluster,
+	addon *addonapiv1beta1.ManagedClusterAddOn) (bool, error)
+
+// AlwaysSPIFFESupported declares that the add-on's agent is built for the spiffe driver on every
+// cluster.
+func AlwaysSPIFFESupported(context.Context, *clusterv1.ManagedCluster, *addonapiv1beta1.ManagedClusterAddOn) (bool, error) {
+	return true, nil
 }
 
 type Updater struct {
