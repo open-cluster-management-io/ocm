@@ -11,6 +11,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/clock"
 
 	clusterv1alpha1 "open-cluster-management.io/api/cluster/v1alpha1"
@@ -392,11 +393,20 @@ func progressivePerGroup(
 		}
 	}
 
-	totalFailureCount := 0
+	// Existing clusters that still hold their group: they are progressing, soaking, or need to be
+	// applied again. Failed clusters within the timeout are retried but don't hold the group.
+	activeClusters := sets.New[string]()
+	for _, c := range rolloutClusters {
+		if c.Status != Failed {
+			activeClusters.Insert(c.ClusterName)
+		}
+	}
+
 	failureBreach := false
 	clusterGroupKeys := clusterGroupsMap.GetOrderedGroupKeys()
 	for _, key := range clusterGroupKeys {
 		groupFailureCount := 0
+		groupActive := false
 		if subclusters, ok := clusterGroupsMap[key]; ok {
 			// Calculate the max failure threshold for the group--the returned error was checked
 			// previously, so it's ignored here
@@ -413,6 +423,10 @@ func progressivePerGroup(
 						failureBreach = groupFailureCount > maxGroupFailures
 					}
 
+					if activeClusters.Has(cluster) {
+						groupActive = true
+					}
+
 					continue
 				}
 
@@ -422,13 +436,12 @@ func progressivePerGroup(
 					GroupKey:    key,
 				}
 				rolloutClusters = append(rolloutClusters, status)
+				groupActive = true
 			}
 
-			totalFailureCount += groupFailureCount
-
-			// As it is perGroup, return if there are clusters to rollOut that aren't
+			// As it is perGroup, return if this group still has clusters to roll out that aren't
 			// Failed/Timeout, or there was a breach of the MaxFailure configuration
-			if len(rolloutClusters)-totalFailureCount > 0 || failureBreach {
+			if groupActive || failureBreach {
 				return RolloutResult{
 					ClustersToRollout: rolloutClusters,
 					ClustersTimeOut:   timeoutClusters,

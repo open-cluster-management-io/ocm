@@ -55,7 +55,55 @@ type ClusterManagementAddOnSpec struct {
 	// hosting-cluster-name to be set. Disabled by default.
 	// +optional
 	HostedModeAutoDiscovery *HostedModeAutoDiscoveryConfig `json:"hostedModeAutoDiscovery,omitempty"`
+
+	// dependencies lists the add-ons that this add-on depends on. Dependencies affect
+	// the status conditions of the add-on only; an unsatisfied dependency does not
+	// block or undo its installation.
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	Dependencies []AddOnDependency `json:"dependencies,omitempty"`
 }
+
+// AddOnDependency is a dependency of an add-on on another add-on.
+type AddOnDependency struct {
+	// name is the name of the ClusterManagementAddOn this add-on depends on.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Name string `json:"name"`
+
+	// type is how the add-on is affected when this dependency is not satisfied.
+	// Required, the default, marks the add-on unavailable; Optional marks it
+	// degraded only.
+	// +optional
+	// +kubebuilder:default=Required
+	Type AddOnDependencyType `json:"type,omitempty"`
+
+	// message describes the impact of this dependency not being satisfied. It is
+	// added to the message of the Degraded condition, for example
+	// "Token-based access to managed clusters is unavailable".
+	// +optional
+	// +kubebuilder:validation:MaxLength=1024
+	Message string `json:"message,omitempty"`
+}
+
+// AddOnDependencyType is how an add-on is affected when one of its dependencies is
+// not satisfied.
+// +kubebuilder:validation:Enum=Required;Optional
+type AddOnDependencyType string
+
+const (
+	// AddOnDependencyTypeRequired means the add-on cannot function without the
+	// dependency. An unsatisfied required dependency sets Degraded=True and
+	// Available=False, both with reason RequiredDependencyNotSatisfied.
+	AddOnDependencyTypeRequired AddOnDependencyType = "Required"
+
+	// AddOnDependencyTypeOptional means the add-on works with reduced functionality
+	// without the dependency. An unsatisfied optional dependency sets Degraded=True
+	// with reason DependencyNotSatisfied and leaves Available to the health check.
+	AddOnDependencyTypeOptional AddOnDependencyType = "Optional"
+)
 
 // HostedModeAutoDiscoveryConfig configures automatic hosting-cluster resolution for addon Hosted mode.
 type HostedModeAutoDiscoveryConfig struct {

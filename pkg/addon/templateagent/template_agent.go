@@ -140,6 +140,9 @@ func (a *CRDTemplateAgentAddon) GetAgentAddonOptions() agent.AgentAddonOptions {
 			PermissionConfig: a.TemplatePermissionConfigFunc(),
 			CSRApproveCheck:  a.TemplateCSRApproveCheckFunc(),
 			CSRSign:          a.TemplateCSRSignFunc(),
+			// An add-on template says with its own spiffe-supported annotation whether its agent is
+			// built for the spiffe driver; the add-on manager copies it to the ManagedClusterAddOn.
+			SPIFFESupported: a.TemplateSPIFFESupportedFunc(),
 		},
 		AgentDeployTriggerClusterFilter: func(old, new *clusterv1.ManagedCluster) bool {
 			return utils.ClusterImageRegistriesAnnotationChanged(old, new) ||

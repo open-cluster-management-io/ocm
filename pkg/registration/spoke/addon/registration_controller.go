@@ -3,9 +3,12 @@ package addon
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	operatorhelpers "github.com/openshift/library-go/pkg/operator/v1helpers"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -13,14 +16,17 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
 
+	addonv1alpha1 "open-cluster-management.io/api/addon/v1alpha1"
 	addonv1beta1 "open-cluster-management.io/api/addon/v1beta1"
 	addonclient "open-cluster-management.io/api/client/addon/clientset/versioned"
 	addoninformerv1beta1 "open-cluster-management.io/api/client/addon/informers/externalversions/addon/v1beta1"
 	addonlisterv1beta1 "open-cluster-management.io/api/client/addon/listers/addon/v1beta1"
 	"open-cluster-management.io/sdk-go/pkg/basecontroller/factory"
 	"open-cluster-management.io/sdk-go/pkg/patcher"
+	"open-cluster-management.io/sdk-go/pkg/spiffe/idtemplate"
 
 	"open-cluster-management.io/ocm/pkg/common/queue"
+	commonspiffe "open-cluster-management.io/ocm/pkg/common/spiffe"
 	"open-cluster-management.io/ocm/pkg/registration/register"
 )
 
@@ -141,6 +147,12 @@ func (c *addOnRegistrationController) syncAddOn(ctx context.Context, syncCtx fac
 		AgentRunningOutsideManagedCluster: isAddonRunningOutsideManagedCluster(addOn),
 		InstallationNamespace:             getAddOnInstallationNamespace(addOn),
 	}
+	if c.addonAuthConfig.GetKubeClientAuth() == SPIFFEDriver {
+		installOption.SPIFFESupported = addOn.Annotations[addonv1alpha1.SPIFFESupportedAnnotationKey] == "true"
+		if n := countKubeClientRegistrations(addOn.Status.Registrations); n > 1 {
+			installOption.SPIFFEKubeClients = n
+		}
+	}
 	configs, err := getRegistrationConfigs(addOnName, c.clusterName, installOption, addOn.Status.Registrations, logger)
 	if err != nil {
 		return err
@@ -169,6 +181,18 @@ func (c *addOnRegistrationController) syncAddOn(ctx context.Context, syncCtx fac
 			// Hash matches - keep the existing controller running
 			// Note: Driver is always excluded from hash, Subject is conditionally included based on driver type
 			syncedConfigs[hash] = cachedConfig
+			// The add-on's SPIFFE ConfigMap is put back if someone changed or deleted it: it tells
+			// the agent where the hub is and which SPIFFE ID the hub must present.
+			if c.addonAuthConfig.GetKubeClientAuth() == SPIFFEDriver && cachedConfig.SPIFFESupported &&
+				cachedConfig.SPIFFEKubeClients == 0 && cachedConfig.registration.Type == addonv1beta1.KubeClient {
+				kubeClient := c.spokeKubeClient
+				if cachedConfig.AgentRunningOutsideManagedCluster {
+					kubeClient = c.managementKubeClient
+				}
+				if _, err := c.writeSPIFFEConfig(ctx, kubeClient, cachedConfig); err != nil {
+					errs = append(errs, err)
+				}
+			}
 			continue
 		}
 
@@ -200,6 +224,10 @@ func (c *addOnRegistrationController) startRegistration(ctx context.Context, con
 	kubeClient := c.spokeKubeClient
 	if config.AgentRunningOutsideManagedCluster {
 		kubeClient = c.managementKubeClient
+	}
+
+	if c.addonAuthConfig.GetKubeClientAuth() == SPIFFEDriver {
+		return c.startSPIFFERegistration(ctx, kubeClient, config)
 	}
 
 	kubeInformerFactory := informers.NewSharedInformerFactoryWithOptions(
@@ -325,4 +353,141 @@ func (c *addOnRegistrationController) cleanup(ctx context.Context, addOnName str
 
 	delete(c.addOnRegistrationConfigs, addOnName)
 	return nil
+}
+
+// SPIFFEDriver is the add-on driver with which each add-on agent authenticates with its own
+// SPIRE-issued SVID.
+const SPIFFEDriver = "spiffe"
+
+// startSPIFFERegistration handles a registration with the spiffe add-on driver. There is no
+// credential to create: the add-on agent gets its own SVID from SPIRE. For an add-on that has
+// declared SPIFFE support, the registration agent writes its <addon>-spiffe ConfigMap. It reports
+// the result in the SPIFFEConfigApplied condition, which it owns, as the csr and token drivers
+// report in conditions of their own; RegistrationApplied stays the add-on manager's.
+func (c *addOnRegistrationController) startSPIFFERegistration(ctx context.Context, kubeClient kubernetes.Interface,
+	config registrationConfig) (context.CancelFunc, error) {
+	update := c.generateStatusUpdate(c.clusterName, config.addOnName)
+	cond := metav1.Condition{
+		Type:   addonv1alpha1.ManagedClusterAddOnConditionSPIFFEConfigApplied,
+		Status: metav1.ConditionTrue,
+		Reason: addonv1alpha1.SPIFFEConfigAppliedReasonApplied,
+		Message: fmt.Sprintf("ConfigMap %s/%s holds the add-on agent's hub settings; the agent authenticates with its own SVID",
+			config.InstallationNamespace, SPIFFEConfigMapName(config.addOnName)),
+	}
+	switch {
+	case config.registration.Type != addonv1beta1.KubeClient:
+		cond.Status, cond.Reason = metav1.ConditionFalse, addonv1alpha1.SPIFFEConfigAppliedReasonCustomSignerNotSupported
+		cond.Message = "customSigner registrations are not supported with the spiffe driver: the hub does not sign certificates"
+	case !config.SPIFFESupported:
+		cond.Status, cond.Reason = metav1.ConditionFalse, addonv1alpha1.SPIFFEConfigAppliedReasonAddOnNotSPIFFEReady
+		cond.Message = fmt.Sprintf("add-on %s hasn't declared that its agent is built for the spiffe driver "+
+			"(annotation %s: \"true\"); its agent can't run on this cluster, which has no hub kubeconfig for it",
+			config.addOnName, addonv1alpha1.SPIFFESupportedAnnotationKey)
+	case config.SPIFFEKubeClients > 1:
+		// Each would write the same <addon>-spiffe ConfigMap, and stopping one would delete it for
+		// the others. The add-on API allows one registration per signer.
+		cond.Status, cond.Reason = metav1.ConditionFalse, addonv1alpha1.SPIFFEConfigAppliedReasonConfigFailed
+		cond.Message = fmt.Sprintf("add-on %s has %d kubeClient registrations; the spiffe driver serves one, "+
+			"because they would share the ConfigMap %s", config.addOnName, config.SPIFFEKubeClients,
+			SPIFFEConfigMapName(config.addOnName))
+	}
+
+	var cmName string
+	var writeErr error
+	if cond.Status == metav1.ConditionTrue {
+		cmName, writeErr = c.writeSPIFFEConfig(ctx, kubeClient, config)
+		if writeErr != nil {
+			cond.Status, cond.Reason = metav1.ConditionFalse, addonv1alpha1.SPIFFEConfigAppliedReasonConfigFailed
+			cond.Message = writeErr.Error()
+		} else {
+			// The add-on's hub kubeconfig from a previous driver: the add-on agent now uses its SVID.
+			legacy := fmt.Sprintf("%s-hub-kubeconfig", config.addOnName)
+			err := kubeClient.CoreV1().Secrets(config.InstallationNamespace).Delete(ctx, legacy, metav1.DeleteOptions{})
+			if err != nil && !errors.IsNotFound(err) {
+				return nil, err
+			}
+		}
+	}
+	if err := update(ctx, cond); err != nil {
+		return nil, err
+	}
+	if writeErr != nil {
+		// It can clear: return an error so the registration isn't kept as done and is tried again.
+		return nil, fmt.Errorf("add-on %s: %w", config.addOnName, writeErr)
+	}
+	return func() {
+		if cmName == "" {
+			return
+		}
+		// The registration is gone, or changed: remove the add-on's settings with it.
+		err := kubeClient.CoreV1().ConfigMaps(config.InstallationNamespace).Delete(context.Background(), cmName, metav1.DeleteOptions{})
+		if err != nil && !errors.IsNotFound(err) {
+			klog.Errorf("failed to delete ConfigMap %s/%s: %v", config.InstallationNamespace, cmName, err)
+		}
+	}, nil
+}
+
+// SPIFFEConfigMapName is the ConfigMap holding an add-on agent's SPIFFE settings, in its install
+// namespace. Nothing in it is secret: the agent's SVID comes from the local Workload API.
+func SPIFFEConfigMapName(addonName string) string { return addonName + "-spiffe" }
+
+// The keys of the SPIFFE ConfigMap; the add-on framework reads them.
+const (
+	SPIFFEConfigHubEndpoint       = "hub-endpoint"
+	SPIFFEConfigHubSPIFFEID       = "hub-spiffe-id"
+	SPIFFEConfigAgentSPIFFEID     = "agent-spiffe-id"
+	SPIFFEConfigWorkloadAPISocket = "workload-api-socket"
+)
+
+// writeSPIFFEConfig writes the add-on agent's hub connection settings and its own SPIFFE ID,
+// rendered from the Klusterlet's addOnAgentIDTemplate: {cluster}, {addon}, {agent} (from the
+// registration's subject, system:...:addon:<addon>:agent:<agent>) and {namespace} (the install
+// namespace).
+func (c *addOnRegistrationController) writeSPIFFEConfig(ctx context.Context, kubeClient kubernetes.Interface,
+	config registrationConfig) (string, error) {
+	getter, ok := c.addonAuthConfig.(interface{ GetSPIFFEOption() *commonspiffe.Option })
+	if !ok || getter.GetSPIFFEOption() == nil {
+		return "", fmt.Errorf("no spiffe settings")
+	}
+	opt := getter.GetSPIFFEOption()
+	td, err := opt.AgentTrustDomain()
+	if err != nil {
+		return "", err
+	}
+	tmpl, err := idtemplate.Compile(idtemplate.KindAddOnAgent, opt.AddOnAgentIDTemplate)
+	if err != nil {
+		return "", err
+	}
+	agentName := config.addOnName + "-agent"
+	if config.registration.KubeClient != nil {
+		if _, name, found := strings.Cut(config.registration.KubeClient.Subject.User, ":agent:"); found && name != "" {
+			agentName = name
+		}
+	}
+	id, err := tmpl.Render(td, map[string]string{
+		idtemplate.Cluster: c.clusterName, idtemplate.AddOn: config.addOnName,
+		idtemplate.Agent: agentName, idtemplate.Namespace: config.InstallationNamespace,
+	})
+	if err != nil {
+		return "", err
+	}
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: SPIFFEConfigMapName(config.addOnName), Namespace: config.InstallationNamespace},
+		Data: map[string]string{
+			SPIFFEConfigHubEndpoint:       opt.HubEndpoint,
+			SPIFFEConfigHubSPIFFEID:       opt.HubSPIFFEID,
+			SPIFFEConfigAgentSPIFFEID:     id.String(),
+			SPIFFEConfigWorkloadAPISocket: opt.WorkloadAPISocket,
+		},
+	}
+	configMaps := kubeClient.CoreV1().ConfigMaps(config.InstallationNamespace)
+	existing, err := configMaps.Get(ctx, cm.Name, metav1.GetOptions{})
+	switch {
+	case errors.IsNotFound(err):
+		_, err = configMaps.Create(ctx, cm, metav1.CreateOptions{})
+	case err == nil && !equality.Semantic.DeepEqual(existing.Data, cm.Data):
+		existing.Data = cm.Data
+		_, err = configMaps.Update(ctx, existing, metav1.UpdateOptions{})
+	}
+	return cm.Name, err
 }

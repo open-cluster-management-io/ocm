@@ -13,12 +13,14 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
+	addonapiv1alpha1 "open-cluster-management.io/api/addon/v1alpha1"
 	addonapiv1beta1 "open-cluster-management.io/api/addon/v1beta1"
 	addonclient "open-cluster-management.io/api/client/addon/clientset/versioned"
 	addoninformerv1beta1 "open-cluster-management.io/api/client/addon/informers/externalversions/addon/v1beta1"
 	addonlisterv1beta1 "open-cluster-management.io/api/client/addon/listers/addon/v1beta1"
 	clusterinformers "open-cluster-management.io/api/client/cluster/informers/externalversions/cluster/v1"
 	clusterlister "open-cluster-management.io/api/client/cluster/listers/cluster/v1"
+	clusterv1 "open-cluster-management.io/api/cluster/v1"
 	"open-cluster-management.io/sdk-go/pkg/patcher"
 
 	"open-cluster-management.io/addon-framework/pkg/agent"
@@ -115,6 +117,43 @@ func findExistingRegistration(config *addonapiv1beta1.RegistrationConfig, index 
 //   - "csr": uses subject from newConfigs, or sets default if empty
 //
 // For CustomSigner type, always uses subject from newConfigs.
+// syncSPIFFESupported sets or removes the spiffe-supported annotation as the add-on's
+// SPIFFESupported says. It reports whether it patched the add-on.
+func (c *addonRegistrationController) syncSPIFFESupported(ctx context.Context, agentAddon agent.AgentAddon,
+	cluster *clusterv1.ManagedCluster, addon *addonapiv1beta1.ManagedClusterAddOn,
+	addonPatcher patcher.Patcher[*addonapiv1beta1.ManagedClusterAddOn, addonapiv1beta1.ManagedClusterAddOnSpec,
+		addonapiv1beta1.ManagedClusterAddOnStatus]) (bool, error) {
+	reg := agentAddon.GetAgentAddonOptions().Registration
+	if reg == nil || reg.SPIFFESupported == nil {
+		return false, nil
+	}
+	supported, err := reg.SPIFFESupported(ctx, cluster, addon)
+	if err != nil {
+		return false, fmt.Errorf("failed to find whether add-on %s supports the spiffe driver: %w", addon.Name, err)
+	}
+	_, annotated := addon.Annotations[addonapiv1alpha1.SPIFFESupportedAnnotationKey]
+	if annotated == supported && (!supported || addon.Annotations[addonapiv1alpha1.SPIFFESupportedAnnotationKey] == "true") {
+		return false, nil
+	}
+	updated := addon.DeepCopy()
+	if supported {
+		if updated.Annotations == nil {
+			updated.Annotations = map[string]string{}
+		}
+		updated.Annotations[addonapiv1alpha1.SPIFFESupportedAnnotationKey] = "true"
+	} else {
+		delete(updated.Annotations, addonapiv1alpha1.SPIFFESupportedAnnotationKey)
+	}
+	if _, err := addonPatcher.PatchLabelAnnotations(ctx, updated, updated.ObjectMeta, addon.ObjectMeta); err != nil {
+		return false, fmt.Errorf("failed to set the spiffe-supported annotation of managedclusteraddon: %w", err)
+	}
+	return true, nil
+}
+
+// ReasonSubjectNotSupportedBySPIFFE is the RegistrationApplied reason when an add-on on a spiffe
+// cluster asks for a kubeClient subject its agents' SVIDs don't map to.
+const ReasonSubjectNotSupportedBySPIFFE = "SubjectNotSupportedBySPIFFE"
+
 func buildRegistrationConfigs(newConfigs []agent.RegistrationConfig, existingRegistrations []addonapiv1beta1.RegistrationConfig,
 	clusterName, addonName string) []addonapiv1beta1.RegistrationConfig {
 	result := []addonapiv1beta1.RegistrationConfig{}
@@ -160,8 +199,8 @@ func buildRegistrationConfigs(newConfigs []agent.RegistrationConfig, existingReg
 				// If no matching existing registration found, clear subject (agent will set it).
 				config.KubeClient.Subject = addonapiv1beta1.KubeClientSubject{}
 			}
-		case "csr":
-			// CSR driver - use subject from newConfigs, or set default if empty
+		case "csr", agent.SPIFFEDriver:
+			// CSR and spiffe drivers - use subject from newConfigs, or set default if empty
 			if equality.Semantic.DeepEqual(config.KubeClient.Subject, addonapiv1beta1.KubeClientSubject{}) {
 				config.KubeClient.Subject = addonapiv1beta1.KubeClientSubject{
 					BaseSubject: addonapiv1beta1.BaseSubject{
@@ -226,6 +265,12 @@ func (c *addonRegistrationController) sync(ctx context.Context, syncCtx factory.
 		*addonapiv1beta1.ManagedClusterAddOn,
 		addonapiv1beta1.ManagedClusterAddOnSpec,
 		addonapiv1beta1.ManagedClusterAddOnStatus](c.addonClient.AddonV1beta1().ManagedClusterAddOns(clusterName))
+
+	// Whether the add-on is built for the spiffe driver goes on each ManagedClusterAddOn, where the
+	// registration agent of a spiffe cluster looks for it.
+	if changed, err := c.syncSPIFFESupported(ctx, agentAddon, managedCluster, managedClusterAddonCopy, addonPatcher); changed || err != nil {
+		return err
+	}
 
 	// patch supported configs
 	var supportedConfigs []addonapiv1beta1.ConfigGroupResource
@@ -329,6 +374,26 @@ func (c *addonRegistrationController) sync(ctx context.Context, syncCtx factory.
 		}
 		if len(ns) > 0 {
 			managedClusterAddonCopy.Status.Namespace = ns
+		}
+	}
+
+	// With the spiffe driver the agent's identity on the hub comes from its SVID, so a custom
+	// kubeClient subject can't be honored.
+	if agent.UsesSPIFFE(managedClusterAddonCopy) {
+		for _, reg := range managedClusterAddonCopy.Status.Registrations {
+			if reg.Type != addonapiv1beta1.KubeClient || reg.KubeClient == nil ||
+				agent.SubjectCarriedBySVID(clusterName, addonName, reg.KubeClient.Subject) {
+				continue
+			}
+			meta.SetStatusCondition(&managedClusterAddonCopy.Status.Conditions, metav1.Condition{
+				Type:   addonapiv1beta1.ManagedClusterAddOnRegistrationApplied,
+				Status: metav1.ConditionFalse,
+				Reason: ReasonSubjectNotSupportedBySPIFFE,
+				Message: fmt.Sprintf("kubeClient subject %q is not the identity an add-on SVID maps to on the hub; "+
+					"with the spiffe driver use the default subject", reg.KubeClient.Subject.User),
+			})
+			_, err = addonPatcher.PatchStatus(ctx, managedClusterAddonCopy, managedClusterAddonCopy.Status, managedClusterAddon.Status)
+			return err
 		}
 	}
 

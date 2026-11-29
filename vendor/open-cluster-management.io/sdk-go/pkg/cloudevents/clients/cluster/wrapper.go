@@ -35,7 +35,7 @@ func (c *ClusterClientSetWrapper) ClusterV1beta2() clusterv1beta2client.ClusterV
 	return nil
 }
 
-func (c *ClusterClientSetWrapper) Discovery() discovery.DiscoveryInterface {
+func (c *ClusterClientSetWrapper) Discovery() discovery.DiscoveryInterfaces {
 	return nil
 }
 

@@ -3,6 +3,7 @@ package v1
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	operatorhelpers "github.com/openshift/library-go/pkg/operator/v1helpers"
@@ -18,6 +19,7 @@ import (
 	clusterv1beta2 "open-cluster-management.io/api/cluster/v1beta2"
 
 	"open-cluster-management.io/ocm/pkg/registration/helpers"
+	"open-cluster-management.io/ocm/pkg/registration/hub/spiffe"
 )
 
 var _ admission.Validator[*v1.ManagedCluster] = &ManagedClusterWebhook{}
@@ -46,6 +48,10 @@ func (r *ManagedClusterWebhook) ValidateCreate(ctx context.Context, managedClust
 		if err := r.allowUpdateAcceptField(managedCluster.Name, req.UserInfo); err != nil {
 			return nil, err
 		}
+	}
+
+	if err := r.allowSPIFFEPin(nil, managedCluster, req.UserInfo); err != nil {
+		return nil, err
 	}
 
 	// check whether the request user has been allowed to set clusterset label
@@ -86,6 +92,13 @@ func (r *ManagedClusterWebhook) ValidateUpdate(
 		}
 	}
 
+	if err := r.allowSPIFFEPin(oldManagedCluster, newManagedCluster, req.UserInfo); err != nil {
+		return nil, err
+	}
+	if err := r.allowRevocationFinalizerRemoval(oldManagedCluster, newManagedCluster, req.UserInfo); err != nil {
+		return nil, err
+	}
+
 	// check whether the request user has been allowed to set clusterset label
 	var originalClusterSetName, currentClusterSetName string
 	if len(oldManagedCluster.Labels) > 0 {
@@ -123,6 +136,61 @@ func (r *ManagedClusterWebhook) validateManagedClusterObj(cluster v1.ManagedClus
 	}
 	if len(errs) != 0 {
 		return apierrors.NewBadRequest(operatorhelpers.NewMultiLineAggregate(errs).Error())
+	}
+	return nil
+}
+
+// spiffePinAnnotations say which trust domain a cluster's SPIFFE agents must be in and which
+// SPIFFE ID registered it. Only the hub gRPC server, which sets them from an agent's SVID, and
+// users who may accept the cluster can set or change them: an agent of another driver, which
+// updates its ManagedCluster on the kube-apiserver directly, can neither pin its cluster nor
+// move it.
+var spiffePinAnnotations = []string{v1.SPIFFETrustDomainAnnotationKey, v1.SPIFFERegisteredByAnnotationKey}
+
+// allowSPIFFEPin refuses a change of the SPIFFE pin annotations by anyone but the gRPC server and
+// users with managedclusters/accept. old is nil on create.
+func (r *ManagedClusterWebhook) allowSPIFFEPin(old, cluster *v1.ManagedCluster, userInfo authenticationv1.UserInfo) error {
+	changed := false
+	for _, key := range spiffePinAnnotations {
+		value, has := cluster.Annotations[key]
+		var oldValue string
+		oldHas := false
+		if old != nil {
+			oldValue, oldHas = old.Annotations[key]
+		}
+		if has != oldHas || value != oldValue {
+			changed = true
+		}
+	}
+	if !changed || (r.grpcServerUser != "" && userInfo.Username == r.grpcServerUser) {
+		return nil
+	}
+	if err := r.allowUpdateAcceptField(cluster.Name, userInfo); err != nil {
+		return apierrors.NewForbidden(v1.Resource("managedclusters/accept"), cluster.Name,
+			fmt.Errorf("only users who may accept cluster %q can set or change its %s and %s annotations",
+				cluster.Name, v1.SPIFFETrustDomainAnnotationKey, v1.SPIFFERegisteredByAnnotationKey))
+	}
+	return nil
+}
+
+// allowRevocationFinalizerRemoval refuses the removal of the spiffe-revocation finalizer by anyone
+// but the registration controller, which removes it once the deleted cluster's record is written
+// or when the feature gate is turned off, and users with managedclusters/accept, who may clear a
+// stuck deletion by hand. A cluster agent of another driver, which may update its own
+// ManagedCluster, can't remove it to delete its cluster without leaving a record.
+func (r *ManagedClusterWebhook) allowRevocationFinalizerRemoval(old, cluster *v1.ManagedCluster,
+	userInfo authenticationv1.UserInfo) error {
+	if !slices.Contains(old.Finalizers, spiffe.RevocationFinalizer) ||
+		slices.Contains(cluster.Finalizers, spiffe.RevocationFinalizer) {
+		return nil
+	}
+	if r.registrationControllerUser != "" && userInfo.Username == r.registrationControllerUser {
+		return nil
+	}
+	if err := r.allowUpdateAcceptField(cluster.Name, userInfo); err != nil {
+		return apierrors.NewForbidden(v1.Resource("managedclusters/accept"), cluster.Name,
+			fmt.Errorf("only the registration controller and users who may accept cluster %q can remove its %s finalizer",
+				cluster.Name, spiffe.RevocationFinalizer))
 	}
 	return nil
 }
