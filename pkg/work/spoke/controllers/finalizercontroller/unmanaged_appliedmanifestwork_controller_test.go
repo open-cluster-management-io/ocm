@@ -1,7 +1,6 @@
 package finalizercontroller
 
 import (
-	"context"
 	"fmt"
 	"testing"
 	"time"
@@ -25,7 +24,6 @@ func TestSyncUnamanagedAppliedWork(t *testing.T) {
 		hubHash                            string
 		agentID                            string
 		evictionGracePeriod                time.Duration
-		manifestWorkInformerSynced         func() bool
 		works                              []runtime.Object
 		appliedWorks                       []runtime.Object
 		expectedQueueLen                   int
@@ -79,57 +77,6 @@ func TestSyncUnamanagedAppliedWork(t *testing.T) {
 					},
 				},
 			},
-			validateAppliedManifestWorkActions: func(t *testing.T, actions []clienttesting.Action) {
-				testingcommon.AssertActions(t, actions, "patch")
-			},
-		},
-		{
-			name:                       "do not start eviction while ManifestWork informer has not synced",
-			appliedManifestWorkName:    "hubhash-test",
-			hubHash:                    "hubhash",
-			agentID:                    "test-agent",
-			manifestWorkInformerSynced: func() bool { return false },
-			works:                      []runtime.Object{},
-			appliedWorks: []runtime.Object{
-				&workapiv1.AppliedManifestWork{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: "hubhash-test",
-					},
-					Spec: workapiv1.AppliedManifestWorkSpec{
-						ManifestWorkName: "test",
-						HubHash:          "hubhash",
-						AgentID:          "test-agent",
-					},
-				},
-			},
-			expectedQueueLen:                   0, // requeued via AddAfter, not the main queue
-			validateAppliedManifestWorkActions: testingcommon.AssertNoActions,
-		},
-		{
-			name:                       "clear evictionStartTime while ManifestWork informer has not synced",
-			appliedManifestWorkName:    "hubhash-test",
-			hubHash:                    "hubhash",
-			agentID:                    "test-agent",
-			manifestWorkInformerSynced: func() bool { return false },
-			works:                      []runtime.Object{},
-			appliedWorks: []runtime.Object{
-				&workapiv1.AppliedManifestWork{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: "hubhash-test",
-					},
-					Spec: workapiv1.AppliedManifestWorkSpec{
-						ManifestWorkName: "test",
-						HubHash:          "hubhash",
-						AgentID:          "test-agent",
-					},
-					Status: workapiv1.AppliedManifestWorkStatus{
-						EvictionStartTime: &metav1.Time{
-							Time: time.Now().Add(-5 * time.Minute),
-						},
-					},
-				},
-			},
-			expectedQueueLen: 0, // requeued via AddAfter, not the main queue
 			validateAppliedManifestWorkActions: func(t *testing.T, actions []clienttesting.Action) {
 				testingcommon.AssertActions(t, actions, "patch")
 			},
@@ -325,21 +272,16 @@ func TestSyncUnamanagedAppliedWork(t *testing.T) {
 				}
 			}
 
-			synced := c.manifestWorkInformerSynced
-			if synced == nil {
-				synced = func() bool { return true }
-			}
 			controller := &unmanagedAppliedWorkController{
 				manifestWorkLister:        informerFactory.Work().V1().ManifestWorks().Lister().ManifestWorks("test"),
 				appliedManifestWorkClient: fakeClient.WorkV1().AppliedManifestWorks(),
 				patcher: patcher.NewPatcher[
 					*workapiv1.AppliedManifestWork, workapiv1.AppliedManifestWorkSpec, workapiv1.AppliedManifestWorkStatus](
 					fakeClient.WorkV1().AppliedManifestWorks()),
-				appliedManifestWorkLister:  informerFactory.Work().V1().AppliedManifestWorks().Lister(),
-				manifestWorkInformerSynced: synced,
-				hubHash:                    c.hubHash,
-				agentID:                    c.agentID,
-				evictionGracePeriod:        c.evictionGracePeriod,
+				appliedManifestWorkLister: informerFactory.Work().V1().AppliedManifestWorks().Lister(),
+				hubHash:                   c.hubHash,
+				agentID:                   c.agentID,
+				evictionGracePeriod:       c.evictionGracePeriod,
 			}
 
 			controllerContext := testingcommon.NewFakeSyncContext(t, c.appliedManifestWorkName)
@@ -420,9 +362,24 @@ func TestCountAgentEvictionStamps(t *testing.T) {
 		}
 	}
 
-	stamped, total := countAgentEvictionStamps(informerFactory.Work().V1().AppliedManifestWorks().Lister(), "agent-1")
-	if stamped != 1 || total != 2 {
-		t.Fatalf("countAgentEvictionStamps=(%d,%d), want (1,2)", stamped, total)
+	lister := informerFactory.Work().V1().AppliedManifestWorks().Lister()
+	cases := []struct {
+		name        string
+		justStamped string
+		wantStamped int
+		wantTotal   int
+	}{
+		{name: "just stamped work not yet reflected by the lister", justStamped: "b", wantStamped: 2, wantTotal: 2},
+		{name: "just stamped work already reflected by the lister", justStamped: "a", wantStamped: 1, wantTotal: 2},
+		{name: "just stamped work missing from the lister", justStamped: "missing", wantStamped: 2, wantTotal: 3},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			stamped, total := countAgentEvictionStamps(lister, "agent-1", c.justStamped)
+			if stamped != c.wantStamped || total != c.wantTotal {
+				t.Fatalf("countAgentEvictionStamps=(%d,%d), want (%d,%d)", stamped, total, c.wantStamped, c.wantTotal)
+			}
+		})
 	}
 }
 
@@ -460,15 +417,14 @@ func TestWarnIfMassEviction(t *testing.T) {
 		patcher: patcher.NewPatcher[
 			*workapiv1.AppliedManifestWork, workapiv1.AppliedManifestWorkSpec, workapiv1.AppliedManifestWorkStatus](
 			fakeClient.WorkV1().AppliedManifestWorks()),
-		appliedManifestWorkLister:  informerFactory.Work().V1().AppliedManifestWorks().Lister(),
-		manifestWorkInformerSynced: func() bool { return true },
-		hubHash:                    "hubhash",
-		agentID:                    agentID,
-		evictionGracePeriod:        time.Hour,
+		appliedManifestWorkLister: informerFactory.Work().V1().AppliedManifestWorks().Lister(),
+		hubHash:                   "hubhash",
+		agentID:                   agentID,
+		evictionGracePeriod:       time.Hour,
 	}
 
 	controllerContext := testingcommon.NewFakeSyncContext(t, "hubhash-w-9")
-	if err := controller.sync(context.TODO(), controllerContext, "hubhash-w-9"); err != nil {
+	if err := controller.sync(t.Context(), controllerContext, "hubhash-w-9"); err != nil {
 		t.Fatalf("sync: %v", err)
 	}
 	testingcommon.AssertActions(t, fakeClient.Actions(), "patch")
@@ -480,7 +436,7 @@ func TestWarnIfMassEviction(t *testing.T) {
 	lastWarn := controller.lastMassEvictionWarnAt
 	controllerContext2 := testingcommon.NewFakeSyncContext(t, "hubhash-w-10")
 	// Ensure w-10 is still unstamped in the store so sync will stamp it again.
-	if err := controller.sync(context.TODO(), controllerContext2, "hubhash-w-10"); err != nil {
+	if err := controller.sync(t.Context(), controllerContext2, "hubhash-w-10"); err != nil {
 		t.Fatalf("second sync: %v", err)
 	}
 	if !controller.lastMassEvictionWarnAt.Equal(lastWarn) {
