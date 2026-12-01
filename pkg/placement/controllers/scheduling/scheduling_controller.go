@@ -223,6 +223,16 @@ func (c *schedulingController) syncPlacement(ctx context.Context, syncCtx factor
 		return nil
 	}
 
+	// The API accepts spreadPolicy, but the scheduler does not implement it yet (enhancement 70).
+	// Warn so users don't assume their decisions are spread across topologies.
+	// Repeated identical events are merged into one EventSeries by the recorder.
+	if len(placement.Spec.SpreadPolicy.SpreadConstraints) > 0 {
+		c.eventsRecorder.Eventf(
+			placement, nil, corev1.EventTypeWarning,
+			"SpreadPolicyNotApplied", "Scheduling",
+			"spreadPolicy is set but not supported by the scheduler; decisions are not spread across topologies")
+	}
+
 	// get all valid clustersetbindings in the placement namespace
 	bindings, err := GetValidManagedClusterSetBindings(placement.Namespace, c.clusterSetBindingLister, c.clusterSetLister)
 	if err != nil {

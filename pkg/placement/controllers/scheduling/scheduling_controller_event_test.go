@@ -146,6 +146,69 @@ func TestCreateOrUpdatePlacementDecision_EventRecording(t *testing.T) {
 	}
 }
 
+func TestSyncPlacement_SpreadPolicyNotAppliedEvent(t *testing.T) {
+	cases := []struct {
+		name         string
+		spreadPolicy clusterapiv1beta1.SpreadPolicy
+		expectEvent  bool
+	}{
+		{
+			name:        "no spreadPolicy",
+			expectEvent: false,
+		},
+		{
+			name: "spreadPolicy with a label key",
+			spreadPolicy: clusterapiv1beta1.SpreadPolicy{
+				SpreadConstraints: []clusterapiv1beta1.SpreadConstraintsTerm{{
+					TopologyKey:     "faultdomain",
+					TopologyKeyType: clusterapiv1beta1.TopologyKeyTypeLabel,
+				}},
+			},
+			expectEvent: true,
+		},
+		{
+			name: "spreadPolicy with a claim key",
+			spreadPolicy: clusterapiv1beta1.SpreadPolicy{
+				SpreadConstraints: []clusterapiv1beta1.SpreadConstraintsTerm{{
+					TopologyKey:     "faultdomain",
+					TopologyKeyType: clusterapiv1beta1.TopologyKeyTypeClaim,
+				}},
+			},
+			expectEvent: true,
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			placement := testinghelpers.NewPlacement(placementNamespace, placementName).Build()
+			placement.Spec.SpreadPolicy = c.spreadPolicy
+
+			ctrl, _, fakeRecorder := newTestSchedulingController(t, []runtime.Object{placement})
+			ctrl.scheduler = &testScheduler{result: &scheduleResult{}}
+
+			key := placementNamespace + "/" + placementName
+			if err := ctrl.syncPlacement(t.Context(), nil, key, placement); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			var events []string
+			for len(fakeRecorder.Events) > 0 {
+				events = append(events, <-fakeRecorder.Events)
+			}
+
+			found := false
+			for _, e := range events {
+				if strings.HasPrefix(e, "Warning SpreadPolicyNotApplied") {
+					found = true
+				}
+			}
+			if found != c.expectEvent {
+				t.Errorf("expected SpreadPolicyNotApplied warning=%v, got events: %v", c.expectEvent, events)
+			}
+		})
+	}
+}
+
 // collectEvents collects events from FakeRecorder with a timeout
 func collectEvents(recorder *kevents.FakeRecorder, expectedCount int, timeout time.Duration) []string {
 	var events []string
