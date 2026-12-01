@@ -335,39 +335,79 @@ func (d *deployReconciler) clusterRolloutStatusFunc(clusterName string, manifest
 	progressingCond := apimeta.FindStatusCondition(manifestWork.Status.Conditions, workv1.WorkProgressing)
 	degradedCond := apimeta.FindStatusCondition(manifestWork.Status.Conditions, workv1.WorkDegraded)
 	appliedCond := apimeta.FindStatusCondition(manifestWork.Status.Conditions, workv1.WorkApplied)
+	availableCond := apimeta.FindStatusCondition(manifestWork.Status.Conditions, workv1.WorkAvailable)
+
+	// A work that observed the current spec and could not apply it has failed, it is not
+	// still pending. Reporting ToApply here hides it from maxFailures and makes the rollout
+	// wait for progressDeadline instead.
+	if appliedCond != nil && appliedCond.ObservedGeneration == manifestWork.Generation &&
+		appliedCond.Status == metav1.ConditionFalse {
+		clsRolloutStatus.Status = clustersdkv1alpha1.Failed
+		clsRolloutStatus.LastTransitionTime = &appliedCond.LastTransitionTime
+
+		return clsRolloutStatus, nil
+	}
 
 	// Check if the work should be in ToApply status
 	if shouldReturnToApply(manifestWork.Generation, appliedCond, progressingCond, degradedCond) {
 		return clsRolloutStatus, nil
 	}
 
-	// Agent has observed the latest spec, determine status based on Progressing and Degraded conditions.
-	// Degraded is an optional condition only used to determine Failed case.
-	// - Progressing=True + Degraded=True → Failed (work is progressing but degraded)
-	// - Progressing=True (not degraded) → Progressing
-	// - Progressing=False → Succeeded
-	// - Unknown state → Progressing (conservative fallback)
+	// The agent has observed the latest spec, so resolve the rollout status:
+	// - Degraded=True                      → Failed
+	// - Progressing=True or Unknown        → Progressing
+	// - Progressing False or absent,
+	//   and Available=True                 → Succeeded
+	// - anything else                      → Progressing (conservative fallback)
+	//
+	// Progressing is optional. An agent that has finished reconciling a ManifestWork reports
+	// Applied and Available only, so its absence means the work has settled rather than that
+	// it is still pending.
+	//
+	// Succeeded requires Available: a work whose resources are applied but not yet available
+	// is not done, and advancing on Applied alone moves the rollout to the next cluster too
+	// early.
 	//
 	// LastTransitionTime is used by rollout strategies to calculate:
 	// - Timeout for Progressing and Failed statuses
 	// - Minimum success time (soak time) for Succeeded status
+	// The fallback Progressing status uses the latest of Applied, Progressing, Available and
+	// Degraded, so the condition that changed status most recently starts the progress
+	// deadline. Using the Progressing timestamp alone would time out a cluster at once when
+	// Available turns False long after Progressing settled.
+	//
+	// Soak time starts when the last condition that Succeeded depends on reached its
+	// current state, so a period when the work was unavailable or degraded does not count.
+	//
+	// Known limitation: the agent sets conditions with meta.SetStatusCondition, which keeps
+	// LastTransitionTime while the status stays the same across generations. After a spec
+	// update where no condition changes status, every timestamp here still belongs to the
+	// earlier generation. The progress deadline and soak time are then measured from that
+	// earlier time: the cluster can briefly time out before Available observes the new
+	// generation, and soak time for the update may already have passed. The work status
+	// has no per-generation timestamp to use instead.
+	latestTime := latestTransitionTime(appliedCond, progressingCond, availableCond, degradedCond)
+
 	switch {
-	case progressingCond.Status == metav1.ConditionTrue && degradedCond != nil && degradedCond.Status == metav1.ConditionTrue:
+	case degradedCond != nil && degradedCond.Status == metav1.ConditionTrue:
 		clsRolloutStatus.Status = clustersdkv1alpha1.Failed
 		clsRolloutStatus.LastTransitionTime = &degradedCond.LastTransitionTime
 
-	case progressingCond.Status == metav1.ConditionTrue:
+	// Progressing=Unknown is not settled either: condition rules aggregate to Unknown when a
+	// resource's state cannot be read, even while Available is True.
+	case progressingCond != nil && progressingCond.Status != metav1.ConditionFalse:
 		clsRolloutStatus.Status = clustersdkv1alpha1.Progressing
 		clsRolloutStatus.LastTransitionTime = &progressingCond.LastTransitionTime
 
-	case progressingCond.Status == metav1.ConditionFalse:
+	case isConditionReady(availableCond, manifestWork.Generation, true):
 		clsRolloutStatus.Status = clustersdkv1alpha1.Succeeded
-		clsRolloutStatus.LastTransitionTime = &progressingCond.LastTransitionTime
+		clsRolloutStatus.LastTransitionTime = latestTime
 
 	default:
-		// Unknown state, conservatively treat as still progressing
+		// Either the agent reported an unknown state, or the work applied but its resources
+		// are not available yet. Both mean the rollout should not advance past this cluster.
 		clsRolloutStatus.Status = clustersdkv1alpha1.Progressing
-		clsRolloutStatus.LastTransitionTime = &progressingCond.LastTransitionTime
+		clsRolloutStatus.LastTransitionTime = latestTime
 	}
 
 	return clsRolloutStatus, nil
@@ -391,8 +431,11 @@ func shouldReturnToApply(generation int64, appliedCond, progressingCond, degrade
 		return true
 	}
 
-	// Check Progressing condition - work must be reconciled by spoke agent
-	if !isConditionReady(progressingCond, generation, false) {
+	// Check Progressing condition if it exists - it must have observed the latest spec.
+	// Progressing is optional: an agent that has finished reconciling a ManifestWork reports
+	// only Applied and Available, so its absence means the rollout is complete rather than
+	// incomplete. Requiring it here would keep such works in ToApply forever.
+	if progressingCond != nil && progressingCond.ObservedGeneration != generation {
 		return true
 	}
 
@@ -404,6 +447,18 @@ func shouldReturnToApply(generation int64, appliedCond, progressingCond, degrade
 	}
 
 	return false
+}
+
+// latestTransitionTime returns the most recent LastTransitionTime among the given
+// conditions, skipping nil ones. It returns nil if every condition is nil.
+func latestTransitionTime(conds ...*metav1.Condition) *metav1.Time {
+	var latest *metav1.Time
+	for _, cond := range conds {
+		if cond != nil && (latest == nil || latest.Before(&cond.LastTransitionTime)) {
+			latest = &cond.LastTransitionTime
+		}
+	}
+	return latest
 }
 
 // isConditionReady checks if a condition is ready for rollout status evaluation.
