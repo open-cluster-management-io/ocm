@@ -745,6 +745,77 @@ func TestFailedToApplyResource(t *testing.T) {
 	})
 }
 
+// TestSyncDeletesResourceDroppedAfterWorkStatusPatchConflict checks that a resource created in a sync whose
+// manifestwork status patch conflicts is still deleted when the next generation of the manifestwork drops it.
+func TestSyncDeletesResourceDroppedAfterWorkStatusPatchConflict(t *testing.T) {
+	work, workKey := newTestCase("delete resource dropped after a status patch conflict").
+		withWorkManifest(
+			testingcommon.NewUnstructured("v1", "NewObject", "ns1", "keep"),
+			testingcommon.NewUnstructured("v1", "NewObject", "ns1", "drop")).
+		newManifestWork()
+	work.Generation = 1
+	controller := newController(t, work, nil, spoketesting.NewFakeRestMapper()).
+		withKubeObject().
+		withUnstructuredObject()
+	syncController := controller.toController()
+	syncController.reconcilers = append(syncController.reconcilers, &appliedManifestWorkReconciler{
+		spokeDynamicClient: controller.dynamicClient,
+		rateLimiter:        workqueue.NewTypedItemExponentialFailureRateLimiter[string](0, time.Second),
+	})
+
+	// Only the first manifestwork status patch conflicts.
+	conflicted := false
+	controller.workClient.PrependReactor("patch", "manifestworks",
+		func(action clienttesting.Action) (handled bool, ret runtime.Object, err error) {
+			if action.GetSubresource() != "status" || conflicted {
+				return false, nil, nil
+			}
+			conflicted = true
+			return true, nil, errors.NewConflict(action.GetResource().GroupResource(), work.Name,
+				fmt.Errorf("the object has been modified"))
+		})
+
+	syncContext := testingcommon.NewFakeSyncContext(t, workKey)
+	if err := syncController.sync(t.Context(), syncContext, work.Name); err == nil {
+		t.Fatal("expected the status patch conflict, got nil")
+	}
+
+	// Sync the next generation, which drops "drop", with the appliedmanifestwork that the first sync left.
+	appliedWorks, err := controller.workClient.WorkV1().AppliedManifestWorks().List(t.Context(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(appliedWorks.Items) != 1 {
+		t.Fatalf("expected 1 appliedmanifestwork, got %d", len(appliedWorks.Items))
+	}
+	newWork := work.DeepCopy()
+	newWork.Generation = 2
+	newWork.Spec.Workload.Manifests = newWork.Spec.Workload.Manifests[:1]
+	informerFactory := workinformers.NewSharedInformerFactory(controller.workClient, 5*time.Minute)
+	if err := informerFactory.Work().V1().ManifestWorks().Informer().GetStore().Add(newWork); err != nil {
+		t.Fatal(err)
+	}
+	if err := informerFactory.Work().V1().AppliedManifestWorks().Informer().GetStore().Add(&appliedWorks.Items[0]); err != nil {
+		t.Fatal(err)
+	}
+	syncController.manifestWorkLister = informerFactory.Work().V1().ManifestWorks().Lister().ManifestWorks("cluster1")
+	syncController.appliedManifestWorkLister = informerFactory.Work().V1().AppliedManifestWorks().Lister()
+
+	if err := syncController.sync(t.Context(), syncContext, work.Name); err != nil {
+		t.Fatal(err)
+	}
+
+	gvr := schema.GroupVersionResource{Version: "v1", Resource: "newobjects"}
+	if _, err := controller.dynamicClient.Resource(gvr).Namespace("ns1").Get(
+		t.Context(), "drop", metav1.GetOptions{}); !errors.IsNotFound(err) {
+		t.Errorf("expected ns1/drop to be deleted, got error %v", err)
+	}
+	if _, err := controller.dynamicClient.Resource(gvr).Namespace("ns1").Get(
+		t.Context(), "keep", metav1.GetOptions{}); err != nil {
+		t.Errorf("expected ns1/keep to stay, got error %v", err)
+	}
+}
+
 func TestUpdateStrategy(t *testing.T) {
 	cases := []*testCase{
 		newTestCase("update single resource with nil updateStrategy").
