@@ -1736,6 +1736,12 @@ func newPrioritizerScore(clusters []string, scores ...int64) PrioritizerScore {
 // This helper reduces boilerplate code in tests.
 // Returns the controller, cluster client, and fake events recorder.
 func newTestSchedulingController(t *testing.T, objs []runtime.Object) (*schedulingController, *clusterfake.Clientset, *kevents.FakeRecorder) {
+	// sync reads placement feature gates, so register them here rather than rely on
+	// another test in the package having run first.
+	if err := features.HubMutableFeatureGate.Add(feature.DefaultHubPlacementFeatureGates); err != nil {
+		t.Fatalf("failed to register placement feature gates: %v", err)
+	}
+
 	clusterClient := clusterfake.NewSimpleClientset(objs...)
 	clusterInformerFactory := newClusterInformerFactory(t, clusterClient, objs...)
 	fakeRecorder := kevents.NewFakeRecorder(100)
