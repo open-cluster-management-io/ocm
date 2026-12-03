@@ -188,16 +188,17 @@ func (m *ManifestWorkController) sync(ctx context.Context, controllerContext fac
 		}
 	}
 
-	// Update work status
+	// Update work status. On error, still patch the appliedmanifestwork status below: otherwise a resource
+	// created in this sync is not recorded, and it leaks if the next generation of the work drops it.
 	_, err = m.manifestWorkPatcher.PatchStatus(ctx, manifestWork, manifestWork.Status, oldManifestWork.Status)
 	if err != nil {
-		return err
+		errs = append(errs, err)
 	}
 
 	_, err = m.appliedManifestWorkPatcher.PatchStatus(
 		ctx, newAppliedManifestWork, newAppliedManifestWork.Status, appliedManifestWork.Status)
 	if err != nil {
-		return err
+		errs = append(errs, err)
 	}
 
 	if len(errs) > 0 {
