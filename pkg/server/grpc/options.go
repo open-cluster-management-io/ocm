@@ -42,6 +42,7 @@ type GRPCServerOptions struct {
 	// These take precedence over the YAML config file loaded by LoadGRPCServerOptions.
 	TLSMinVersionOverride   string
 	TLSCipherSuitesOverride string
+	TLSGroupsOverride       string
 }
 
 func NewGRPCServerOptions() *GRPCServerOptions {
@@ -63,12 +64,12 @@ func (o *GRPCServerOptions) Run(ctx context.Context, controllerContext *controll
 
 	// Override gRPC server TLS settings from CLI flags if provided.
 	// These flags are injected by the cluster-manager operator via the deployment manifest.
-	if o.TLSMinVersionOverride != "" || o.TLSCipherSuitesOverride != "" {
-		if err := serverOptions.ApplyTLSFlags(o.TLSMinVersionOverride, o.TLSCipherSuitesOverride); err != nil {
+	if o.TLSMinVersionOverride != "" || o.TLSCipherSuitesOverride != "" || o.TLSGroupsOverride != "" {
+		if err := serverOptions.ApplyTLSFlags(o.TLSMinVersionOverride, o.TLSCipherSuitesOverride, o.TLSGroupsOverride); err != nil {
 			return fmt.Errorf("failed to apply gRPC TLS overrides: %w", err)
 		}
-		klog.Infof("gRPC server TLS overridden: minVersion=%s, cipherSuites=%v",
-			o.TLSMinVersionOverride, serverOptions.CipherSuites)
+		klog.Infof("gRPC server TLS overridden: minVersion=%s, cipherSuites=%v, groups=%s",
+			o.TLSMinVersionOverride, serverOptions.CipherSuites, serverOptions.Groups)
 	}
 
 	clients, err := NewClients(controllerContext)

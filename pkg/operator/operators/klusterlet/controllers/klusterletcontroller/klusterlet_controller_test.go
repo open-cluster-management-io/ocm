@@ -43,6 +43,7 @@ import (
 	"open-cluster-management.io/sdk-go/pkg/basecontroller/events"
 	"open-cluster-management.io/sdk-go/pkg/basecontroller/factory"
 	"open-cluster-management.io/sdk-go/pkg/patcher"
+	sdktls "open-cluster-management.io/sdk-go/pkg/tls"
 
 	"open-cluster-management.io/ocm/manifests"
 	testingcommon "open-cluster-management.io/ocm/pkg/common/testing"
@@ -2741,6 +2742,100 @@ func TestManagedClusterIamRoleArn(t *testing.T) {
 			roleArn := managedClusterIamRole.arn()
 			if !strings.HasPrefix(roleArn, c.expectedPrefix) {
 				t.Errorf("expected role arn to start with %q, but got %q", c.expectedPrefix, roleArn)
+			}
+		})
+	}
+}
+
+func TestPopulateTLSConfigGroups(t *testing.T) {
+	cases := []struct {
+		name           string
+		configMap      *corev1.ConfigMap
+		wantError      bool
+		wantGroups     string
+		wantMinVersion string
+	}{
+		{
+			name: "groups in the ConfigMap are serialized to the rendering config",
+			configMap: &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: sdktls.ConfigMapName, Namespace: "open-cluster-management"},
+				Data: map[string]string{
+					sdktls.ConfigMapKeyMinVersion: "VersionTLS12",
+					sdktls.ConfigMapKeyGroups:     "X25519MLKEM768,x25519,secp256r1",
+				},
+			},
+			wantGroups:     "X25519MLKEM768,x25519,secp256r1",
+			wantMinVersion: "VersionTLS12",
+		},
+		{
+			name: "no groups key leaves TLSGroups empty",
+			configMap: &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: sdktls.ConfigMapName, Namespace: "open-cluster-management"},
+				Data: map[string]string{
+					sdktls.ConfigMapKeyMinVersion: "VersionTLS12",
+				},
+			},
+			wantMinVersion: "VersionTLS12",
+		},
+		{
+			name:           "ConfigMap absent - no error, agent defaults",
+			configMap:      nil,
+			wantMinVersion: "",
+		},
+		{
+			name: "unsupported group names are skipped",
+			configMap: &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: sdktls.ConfigMapName, Namespace: "open-cluster-management"},
+				Data: map[string]string{
+					sdktls.ConfigMapKeyMinVersion: "VersionTLS12",
+					sdktls.ConfigMapKeyGroups:     "x25519,FutureGroup",
+				},
+			},
+			wantGroups:     "x25519",
+			wantMinVersion: "VersionTLS12",
+		},
+		{
+			name: "all unsupported groups are an error",
+			configMap: &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: sdktls.ConfigMapName, Namespace: "open-cluster-management"},
+				Data: map[string]string{
+					sdktls.ConfigMapKeyMinVersion: "VersionTLS12",
+					sdktls.ConfigMapKeyGroups:     "FutureGroup1,FutureGroup2",
+				},
+			},
+			wantError: true,
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var objects []runtime.Object
+			if c.configMap != nil {
+				objects = append(objects, c.configMap)
+			}
+			controller := &klusterletController{
+				kubeClient:        fakekube.NewSimpleClientset(objects...),
+				operatorNamespace: "open-cluster-management",
+			}
+
+			config := &klusterletConfig{}
+			err := controller.populateTLSConfig(context.Background(), config)
+
+			if c.wantError {
+				if err == nil {
+					t.Fatal("expected an error but got none")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if config.TLSGroups != c.wantGroups {
+				t.Errorf("expected TLSGroups %q, got %q", c.wantGroups, config.TLSGroups)
+			}
+			if config.TLSMinVersion != c.wantMinVersion {
+				t.Errorf("expected TLSMinVersion %q, got %q", c.wantMinVersion, config.TLSMinVersion)
 			}
 		})
 	}

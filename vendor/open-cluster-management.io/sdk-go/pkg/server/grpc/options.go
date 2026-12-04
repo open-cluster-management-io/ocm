@@ -21,6 +21,7 @@ type GRPCServerOptions struct {
 	TLSMinVersion           string        `json:"tls_min_version" yaml:"tls_min_version"`
 	TLSMaxVersion           string        `json:"tls_max_version" yaml:"tls_max_version"`
 	CipherSuites            string        `json:"cipher_suites" yaml:"cipher_suites"`
+	Groups                  string        `json:"groups" yaml:"groups"`
 	ServerBindPort          string        `json:"server_bind_port" yaml:"server_bind_port"`
 	MaxConcurrentStreams    uint32        `json:"max_concurrent_streams" yaml:"max_concurrent_streams"`
 	MaxReceiveMessageSize   int           `json:"max_receive_message_size" yaml:"max_receive_message_size"`
@@ -39,6 +40,7 @@ type GRPCServerOptions struct {
 	tlsMinVersion  uint16
 	tlsMaxVersion  uint16
 	cipherSuiteIDs []uint16
+	curveIDs       []tls.CurveID
 }
 
 func LoadGRPCServerOptions(configPath string) (*GRPCServerOptions, error) {
@@ -128,18 +130,30 @@ func (o *GRPCServerOptions) Validate() error {
 		return fmt.Errorf("cert_watch_interval (%v) must be greater than 30 seconds", o.CertWatchInterval)
 	}
 
-	return o.parseCipherSuiteIDs()
+	if err := o.parseCipherSuiteIDs(); err != nil {
+		return err
+	}
+
+	return o.parseGroupIDs()
 }
 
 // ApplyTLSFlags overrides TLS settings loaded from the config file with values
-// from --tls-min-version and --tls-cipher-suites command-line flags.
-// Called after LoadGRPCServerOptions so flags take precedence over the config file.
-func (o *GRPCServerOptions) ApplyTLSFlags(minVersion, cipherSuites string) error {
+// from --tls-min-version, --tls-cipher-suites, and --tls-groups command-line
+// flags. Called after LoadGRPCServerOptions so flags take precedence over the
+// config file. The groups parameter is optional for backward compatibility:
+// ApplyTLSFlags(minVersion, cipherSuites) keeps working.
+func (o *GRPCServerOptions) ApplyTLSFlags(minVersion, cipherSuites string, groups ...string) error {
+	if len(groups) > 1 {
+		return fmt.Errorf("ApplyTLSFlags takes at most one groups argument, got %d", len(groups))
+	}
 	if minVersion != "" {
 		o.TLSMinVersion = minVersion
 	}
 	if cipherSuites != "" {
 		o.CipherSuites = cipherSuites
+	}
+	if len(groups) == 1 && groups[0] != "" {
+		o.Groups = groups[0]
 	}
 	return o.Validate()
 }
@@ -155,5 +169,31 @@ func (o *GRPCServerOptions) parseCipherSuiteIDs() error {
 		return fmt.Errorf("unrecognized cipher suite: %s", unsupported[0])
 	}
 	o.cipherSuiteIDs = ids
+	return nil
+}
+
+// parseGroupIDs converts the Groups IANA names (or numeric code points) into
+// tls.CurveID values using the shared pkg/tls parsing utilities. Unlike
+// cipher suites, unrecognized group names are skipped with a warning rather
+// than rejected: the group registry is actively growing (post-quantum
+// hybrids), and a value rendered by a component built against a newer sdk-go
+// may reference a group this build does not know. Dropping a group only ever
+// narrows the offered set; a value that yields no groups at all is an error
+// so the server never silently falls back to Go's default group preferences.
+func (o *GRPCServerOptions) parseGroupIDs() error {
+	if o.Groups == "" {
+		// Clear any previously parsed IDs so repeated validation on the same
+		// options object restores the default group selection.
+		o.curveIDs = nil
+		return nil
+	}
+	ids, unsupported := pkgtls.ParseGroups(o.Groups)
+	for _, name := range unsupported {
+		klog.Warningf("Skipping unrecognized TLS group %q", name)
+	}
+	if len(ids) == 0 {
+		return fmt.Errorf("no supported groups found in %q", o.Groups)
+	}
+	o.curveIDs = ids
 	return nil
 }

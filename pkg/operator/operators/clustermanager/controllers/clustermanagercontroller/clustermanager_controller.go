@@ -70,6 +70,7 @@ type clusterManagerController struct {
 	imagePullSecretName           string
 	tlsMinVersion                 string
 	tlsCipherSuites               string
+	tlsGroups                     string
 }
 
 type clusterManagerReconcile interface {
@@ -100,6 +101,7 @@ func NewClusterManagerController(
 	imagePullSecretName string,
 	tlsMinVersion string,
 	tlsCipherSuites string,
+	tlsGroups string,
 ) factory.Controller {
 	controller := &clusterManagerController{
 		operatorKubeClient: operatorKubeClient,
@@ -120,6 +122,7 @@ func NewClusterManagerController(
 		imagePullSecretName:           imagePullSecretName,
 		tlsMinVersion:                 tlsMinVersion,
 		tlsCipherSuites:               tlsCipherSuites,
+		tlsGroups:                     tlsGroups,
 	}
 
 	return factory.New().WithSync(controller.sync).
@@ -262,6 +265,7 @@ func (n *clusterManagerController) sync(ctx context.Context, controllerContext f
 	// Set TLS config for all managed hub component deployments
 	config.TLSMinVersion = n.tlsMinVersion
 	config.TLSCipherSuites = n.tlsCipherSuites
+	config.TLSGroups = n.tlsGroups
 
 	// Update finalizer at first
 	if clusterManager.DeletionTimestamp.IsZero() {

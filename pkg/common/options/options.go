@@ -24,6 +24,7 @@ type Options struct {
 	QPS             float32
 	TLSMinVersion   string
 	TLSCipherSuites string
+	TLSGroups       string
 	HealthCheckPort int32
 }
 
@@ -58,6 +59,10 @@ func (o *Options) AddFlags(flags *pflag.FlagSet) {
 	flags.StringVar(&o.TLSCipherSuites, "tls-cipher-suites", "",
 		"Comma-separated list of TLS cipher suites for the serving endpoint. "+
 			"If omitted, the default Go cipher suites are used.")
+	flags.StringVar(&o.TLSGroups, "tls-groups", "",
+		"Comma-separated list of TLS named groups (key exchange groups) for the serving endpoint, "+
+			"as IANA registered names (e.g. x25519, secp256r1, X25519MLKEM768) or numeric code points. "+
+			"If omitted, the default Go group preferences are used.")
 	flags.Int32Var(&o.HealthCheckPort, "health-port", 0,
 		"Port for the health check endpoint. If not set or 0, the default port 8443 is used.")
 	if o.CmdConfig != nil {
@@ -85,7 +90,10 @@ func (o *Options) AddFlags(flags *pflag.FlagSet) {
 // Inside cmd.Run, StartController calls Config() which reads the file; the TLS
 // values survive SetRecommendedHTTPServingInfoDefaults because DefaultString
 // only sets fields that are empty.
-func writeTLSServingConfig(cmd *cobra.Command, minVersion, cipherSuites string, healthPort int32) error {
+// The groups are translated to numeric IANA code points because the
+// ServingInfo schema carries CurvePreferences as []int32; library-go's serving
+// options builder applies them as tls.Config.CurvePreferences.
+func writeTLSServingConfig(cmd *cobra.Command, minVersion, cipherSuites, groups string, healthPort int32) error {
 	content := "apiVersion: operator.openshift.io/v1alpha1\nkind: GenericOperatorConfig\nservingInfo:\n"
 	if healthPort > 0 {
 		content += fmt.Sprintf("  bindAddress: \"0.0.0.0:%d\"\n", healthPort)
@@ -97,6 +105,25 @@ func writeTLSServingConfig(cmd *cobra.Command, minVersion, cipherSuites string, 
 		content += "  cipherSuites:\n"
 		for _, c := range strings.Split(cipherSuites, ",") {
 			content += "  - " + strings.TrimSpace(c) + "\n"
+		}
+	}
+	if groups != "" {
+		curves, _ := tlslib.ParseGroups(groups)
+		if len(curves) > 0 {
+			content += "  curvePreferences:\n"
+			// A value can name a group and also give its numeric code point
+			// (e.g. "x25519,29"), or use two aliases for the same curve (e.g.
+			// "P256,secp256r1"); the serving options builder rejects duplicate
+			// curve IDs, so keep only the first occurrence of each.
+			seen := make(map[uint16]bool, len(curves))
+			for _, curve := range curves {
+				id := uint16(curve)
+				if seen[id] {
+					continue
+				}
+				seen[id] = true
+				content += fmt.Sprintf("  - %d\n", id)
+			}
 		}
 	}
 	f, err := os.CreateTemp("/tmp", "ocm-controller-tls-*.yaml")
@@ -126,7 +153,8 @@ func (o *Options) ApplyTLSToCommand(cmd *cobra.Command) {
 			}
 		}
 		// Only inject when at least one TLS or health-port flag is set and --config not already provided.
-		if (o.TLSMinVersion == "" && o.TLSCipherSuites == "" && o.HealthCheckPort == 0) || cmd.Flags().Changed("config") {
+		if (o.TLSMinVersion == "" && o.TLSCipherSuites == "" && o.TLSGroups == "" && o.HealthCheckPort == 0) ||
+			cmd.Flags().Changed("config") {
 			return nil
 		}
 		if o.HealthCheckPort != 0 && (o.HealthCheckPort < 1 || o.HealthCheckPort > 65535) {
@@ -134,12 +162,14 @@ func (o *Options) ApplyTLSToCommand(cmd *cobra.Command) {
 		}
 		// Validate TLS flags up-front so invalid values are caught early with a
 		// clear error rather than being deferred to library-go's YAML parsing.
-		if o.TLSMinVersion != "" || o.TLSCipherSuites != "" {
-			if _, err := tlslib.ConfigFromFlags(o.TLSMinVersion, o.TLSCipherSuites); err != nil {
+		// Unsupported group names are logged and skipped by ConfigFromFlags;
+		// a value that yields no groups at all is an error.
+		if o.TLSMinVersion != "" || o.TLSCipherSuites != "" || o.TLSGroups != "" {
+			if _, err := tlslib.ConfigFromFlags(o.TLSMinVersion, o.TLSCipherSuites, o.TLSGroups); err != nil {
 				return fmt.Errorf("invalid TLS flags: %w", err)
 			}
 		}
-		return writeTLSServingConfig(cmd, o.TLSMinVersion, o.TLSCipherSuites, o.HealthCheckPort)
+		return writeTLSServingConfig(cmd, o.TLSMinVersion, o.TLSCipherSuites, o.TLSGroups, o.HealthCheckPort)
 	}
 }
 
@@ -175,7 +205,11 @@ func applyTLSFromConfigMap(ctx context.Context, kubeClient kubernetes.Interface,
 	if len(tlsCfg.CipherSuites) > 0 {
 		cipherSuites = tlslib.CipherSuitesToString(tlsCfg.CipherSuites)
 	}
-	return writeTLSServingConfig(cmd, minVersion, cipherSuites, healthPort)
+	groups := ""
+	if len(tlsCfg.Groups) > 0 {
+		groups = tlslib.GroupsToString(tlsCfg.Groups)
+	}
+	return writeTLSServingConfig(cmd, minVersion, cipherSuites, groups, healthPort)
 }
 
 // ApplyTLSFromConfigMapToCommand installs a PersistentPreRunE hook that reads

@@ -83,6 +83,7 @@ func TestGRPCStartFuncBridgesTLSFlags(t *testing.T) {
 	opts := commonoptions.NewOptions()
 	opts.TLSMinVersion = "VersionTLS12"
 	opts.TLSCipherSuites = "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
+	opts.TLSGroups = "x25519,secp256r1"
 
 	grpcServerOpts := grpcopts.NewGRPCServerOptions()
 	startFunc := grpcStartFunc(opts, grpcServerOpts)
@@ -102,6 +103,9 @@ func TestGRPCStartFuncBridgesTLSFlags(t *testing.T) {
 	if grpcServerOpts.TLSCipherSuitesOverride != "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256" {
 		t.Errorf("expected TLSCipherSuitesOverride=TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, got %q",
 			grpcServerOpts.TLSCipherSuitesOverride)
+	}
+	if grpcServerOpts.TLSGroupsOverride != "x25519,secp256r1" {
+		t.Errorf("expected TLSGroupsOverride=x25519,secp256r1, got %q", grpcServerOpts.TLSGroupsOverride)
 	}
 
 	// The error should be from client creation, not TLS parsing

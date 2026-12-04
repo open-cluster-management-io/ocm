@@ -241,11 +241,13 @@ func TestApplyTLSToCommand(t *testing.T) {
 		name            string
 		tlsMinVersion   string
 		tlsCipherSuites string
+		tlsGroups       string
 		configPreSet    bool
 		wantConfigSet   bool
 		wantError       bool
 		wantMinVersion  string
 		wantCiphers     []string
+		wantCurves      []string
 	}{
 		{
 			name:          "no TLS flags set — no-op",
@@ -272,6 +274,33 @@ func TestApplyTLSToCommand(t *testing.T) {
 			wantCiphers:     []string{"TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256"},
 		},
 		{
+			// Groups alone must trigger the injection; they are translated to
+			// numeric IANA code points in the serving config (x25519=29,
+			// secp256r1=23), which library-go applies as CurvePreferences.
+			name:          "only tls-groups set — accepted, triggers injection",
+			tlsGroups:     "x25519,secp256r1",
+			wantConfigSet: true,
+			wantCurves:    []string{"curvePreferences:", "- 29", "- 23"},
+		},
+		{
+			name:           "tls-groups with an unsupported name — skipped, not an error",
+			tlsMinVersion:  "VersionTLS12",
+			tlsGroups:      "x25519,FutureGroup",
+			wantConfigSet:  true,
+			wantMinVersion: "VersionTLS12",
+			wantCurves:     []string{"curvePreferences:", "- 29"},
+		},
+		{
+			name:      "tls-groups yielding no groups — error before file creation",
+			tlsGroups: "FutureGroup1,FutureGroup2",
+			wantError: true,
+		},
+		{
+			name:      "separator-only tls-groups — error before file creation",
+			tlsGroups: ",",
+			wantError: true,
+		},
+		{
 			name:          "user already provided --config — skip injection",
 			tlsMinVersion: "VersionTLS13",
 			configPreSet:  true,
@@ -294,6 +323,7 @@ func TestApplyTLSToCommand(t *testing.T) {
 			opts := NewOptions()
 			opts.TLSMinVersion = c.tlsMinVersion
 			opts.TLSCipherSuites = c.tlsCipherSuites
+			opts.TLSGroups = c.tlsGroups
 
 			// Simulate library-go's --config flag.
 			cmd := &cobra.Command{Use: "test"}
@@ -357,6 +387,17 @@ func TestApplyTLSToCommand(t *testing.T) {
 					t.Errorf("expected config to contain cipher %q, got:\n%s", cipher, s)
 				}
 			}
+			if len(c.wantCurves) > 0 && !strings.Contains(s, "curvePreferences:") {
+				t.Errorf("expected config to contain curvePreferences, got:\n%s", s)
+			}
+			for _, curve := range c.wantCurves {
+				if !strings.Contains(s, curve) {
+					t.Errorf("expected config to contain curve %q, got:\n%s", curve, s)
+				}
+			}
+			if len(c.wantCurves) == 0 && strings.Contains(s, "curvePreferences") {
+				t.Errorf("expected config to NOT contain curvePreferences, got:\n%s", s)
+			}
 		})
 	}
 }
@@ -368,6 +409,7 @@ func TestApplyTLSFromConfigMap(t *testing.T) {
 		wantConfigSet  bool
 		wantMinVersion string
 		wantCiphers    []string
+		wantCurves     []string
 	}{
 		{
 			name:          "ConfigMap not found -- no-op",
@@ -403,6 +445,22 @@ func TestApplyTLSFromConfigMap(t *testing.T) {
 			wantConfigSet:  true,
 			wantMinVersion: "VersionTLS12",
 			wantCiphers:    []string{"TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"},
+		},
+		{
+			name: "ConfigMap with VersionTLS12 and groups",
+			configMap: &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      tlslib.ConfigMapName,
+					Namespace: "test-ns",
+				},
+				Data: map[string]string{
+					tlslib.ConfigMapKeyMinVersion: "VersionTLS12",
+					tlslib.ConfigMapKeyGroups:     "x25519,secp256r1",
+				},
+			},
+			wantConfigSet:  true,
+			wantMinVersion: "VersionTLS12",
+			wantCurves:     []string{"curvePreferences:", "- 29", "- 23"},
 		},
 		{
 			name: "empty ConfigMap data -- uses default VersionTLS12",
@@ -460,6 +518,17 @@ func TestApplyTLSFromConfigMap(t *testing.T) {
 				if !strings.Contains(s, cipher) {
 					t.Errorf("expected config to contain cipher %q, got:\n%s", cipher, s)
 				}
+			}
+			if len(c.wantCurves) > 0 && !strings.Contains(s, "curvePreferences:") {
+				t.Errorf("expected config to contain curvePreferences, got:\n%s", s)
+			}
+			for _, curve := range c.wantCurves {
+				if !strings.Contains(s, curve) {
+					t.Errorf("expected config to contain curve %q, got:\n%s", curve, s)
+				}
+			}
+			if len(c.wantCurves) == 0 && strings.Contains(s, "curvePreferences") {
+				t.Errorf("expected config to NOT contain curvePreferences, got:\n%s", s)
 			}
 		})
 	}
@@ -580,5 +649,48 @@ func TestApplyTLSFromConfigMapWithHealthPort(t *testing.T) {
 	s := string(content)
 	if !strings.Contains(s, "bindAddress: \"0.0.0.0:9443\"") {
 		t.Errorf("expected bindAddress with port 9443, got:\n%s", s)
+	}
+}
+
+// TestApplyTLSToCommandDeduplicatesGroups pins that a groups value naming a
+// group and its numeric code point (e.g. "x25519,29"), or using two aliases
+// for the same curve (e.g. "P256,secp256r1"), emits exactly one
+// curvePreferences entry: the serving options builder rejects duplicate IDs,
+// which would otherwise fail component startup.
+func TestApplyTLSToCommandDeduplicatesGroups(t *testing.T) {
+	cases := []struct {
+		name   string
+		groups string
+		wantID string
+	}{
+		{name: "name and numeric code point", groups: "x25519,29", wantID: "- 29"},
+		{name: "two aliases for the same curve", groups: "P256,secp256r1", wantID: "- 23"},
+		{name: "duplicate name and code point among others", groups: "x25519,29,secp384r1", wantID: "- 29"},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			opts := NewOptions()
+			opts.TLSGroups = c.groups
+
+			cmd := &cobra.Command{Use: "test"}
+			var configFile string
+			cmd.Flags().StringVar(&configFile, "config", "", "")
+
+			opts.ApplyTLSToCommand(cmd)
+			if err := cmd.PersistentPreRunE(cmd, nil); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			defer os.Remove(configFile)
+
+			content, err := os.ReadFile(configFile)
+			if err != nil {
+				t.Fatalf("failed to read generated config file: %v", err)
+			}
+			if n := strings.Count(string(content), c.wantID); n != 1 {
+				t.Errorf("expected exactly one %q entry in curvePreferences, got %d:\n%s",
+					c.wantID, n, content)
+			}
+		})
 	}
 }

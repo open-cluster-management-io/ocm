@@ -29,6 +29,7 @@ type WebhookOptions struct {
 	// TLS configuration flags
 	TLSMinVersion   string
 	TLSCipherSuites string
+	TLSGroups       string
 
 	// for testing
 	Cfg *rest.Config
@@ -61,6 +62,10 @@ func (c *WebhookOptions) AddFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&c.TLSCipherSuites, "tls-cipher-suites", c.TLSCipherSuites,
 		"Comma-separated list of cipher suites for the server. "+
 			"If not set, uses Go's default cipher suites for the specified TLS version.")
+	fs.StringVar(&c.TLSGroups, "tls-groups", c.TLSGroups,
+		"Comma-separated list of TLS named groups (key exchange groups) for the server, "+
+			"as IANA registered names (e.g. x25519, secp256r1, X25519MLKEM768) or numeric code points. "+
+			"If not set, uses Go's default group preferences.")
 }
 
 type WebhookInitializer interface {
@@ -90,7 +95,7 @@ func (c *WebhookOptions) RunWebhookServer(ctx context.Context) error {
 	}
 
 	// Parse TLS configuration from flags or use default (TLS 1.2)
-	tlsConfig, err := tlslib.ConfigFromFlags(c.TLSMinVersion, c.TLSCipherSuites)
+	tlsConfig, err := tlslib.ConfigFromFlags(c.TLSMinVersion, c.TLSCipherSuites, c.TLSGroups)
 	if err != nil {
 		logger.Error(err, "invalid TLS configuration flags")
 		return err

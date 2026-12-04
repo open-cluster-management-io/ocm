@@ -42,7 +42,7 @@ require (
 	k8s.io/utils v0.0.0-20260707023825-cf1189d6abe3
 	open-cluster-management.io/addon-framework v1.4.1-0.20261120203526-206153a346f4
 	open-cluster-management.io/api v1.4.1-0.20261119191600-32701950496c
-	open-cluster-management.io/sdk-go v1.4.0
+	open-cluster-management.io/sdk-go v1.5.1
 	sigs.k8s.io/about-api v0.0.0-20250131010323-518069c31c03
 	sigs.k8s.io/cluster-inventory-api v0.2.0
 	sigs.k8s.io/controller-runtime v0.25.3
