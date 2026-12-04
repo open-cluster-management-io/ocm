@@ -1,0 +1,15 @@
+{{- if or ( eq .Values.klusterlet.mode "Singleton") (eq .Values.klusterlet.mode "Default") }}
+{{- if and (not .Values.noOperator) (include "spiffeEnabled" .) }}
+# The permission of the spiffe registration driver: the ValidatingAdmissionPolicy, and its
+# binding, that checks the spiffe-role label of the agent pods. Granted only where a Klusterlet
+# uses the spiffe driver.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: klusterlet-spiffe
+rules:
+- apiGroups: ["admissionregistration.k8s.io"]
+  resources: ["validatingadmissionpolicies", "validatingadmissionpolicybindings"]
+  verbs: ["create", "get", "update", "delete"]
+{{- end }}
+{{- end }}

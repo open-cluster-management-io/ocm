@@ -37,6 +37,10 @@ type registrationConfig struct {
 type addonInstallOption struct {
 	InstallationNamespace             string `json:"installationNamespace"`
 	AgentRunningOutsideManagedCluster bool   `json:"agentRunningOutsideManagedCluster"`
+	// SPIFFESupported is whether the add-on has declared that its agent is built for the spiffe
+	// driver. It is in the hash, so the registration is redone when the declaration appears; it is
+	// omitted when false, so the hashes of other add-ons don't change.
+	SPIFFESupported bool `json:"spiffeSupported,omitempty"`
 }
 
 // getAddOnInstallationNamespace returns addon installation namespace from addon spec.

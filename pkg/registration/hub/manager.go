@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/openshift/library-go/pkg/controller/controllercmd"
@@ -45,11 +46,13 @@ import (
 	"open-cluster-management.io/ocm/pkg/registration/hub/managedcluster"
 	"open-cluster-management.io/ocm/pkg/registration/hub/managedclusterset"
 	"open-cluster-management.io/ocm/pkg/registration/hub/managedclustersetbinding"
+	"open-cluster-management.io/ocm/pkg/registration/hub/spiffe"
 	"open-cluster-management.io/ocm/pkg/registration/hub/taint"
 	"open-cluster-management.io/ocm/pkg/registration/register"
 	awsirsa "open-cluster-management.io/ocm/pkg/registration/register/aws_irsa"
 	"open-cluster-management.io/ocm/pkg/registration/register/csr"
 	"open-cluster-management.io/ocm/pkg/registration/register/grpc"
+	spiffedriver "open-cluster-management.io/ocm/pkg/registration/register/spiffe"
 )
 
 // HubManagerOptions holds configuration for hub manager controller
@@ -69,6 +72,16 @@ type HubManagerOptions struct {
 	GRPCCAFile            string
 	GRPCCAKeyFile         string
 	GRPCSigningDuration   time.Duration
+
+	// SPIFFEMaxSVIDLifetime and SPIFFEMaxClockSkew size the deletion records of the spiffe
+	// driver: a record is kept until deletionTimestamp + both.
+	SPIFFEMaxSVIDLifetime time.Duration
+	// SPIFFEAutoApprovedIdentities are the SPIFFE IDs whose clusters are accepted automatically.
+	SPIFFEAutoApprovedIdentities []string
+	SPIFFEMaxClockSkew           time.Duration
+	// SPIFFERecordNamespace is where the deletion records are kept. Empty means the namespace the
+	// hub runs in.
+	SPIFFERecordNamespace string
 }
 
 // NewHubManagerOptions returns a HubManagerOptions
@@ -79,7 +92,15 @@ func NewHubManagerOptions() *HubManagerOptions {
 		ImportOption:               importeroptions.New(),
 		EnabledRegistrationDrivers: []string{operatorv1.CSRAuthType},
 		GRPCSigningDuration:        720 * time.Hour,
+		SPIFFEMaxSVIDLifetime:      24 * time.Hour,
+		SPIFFEMaxClockSkew:         5 * time.Minute,
 	}
+}
+
+// spiffeEnabled reports whether the spiffe registration driver is enabled.
+func (m *HubManagerOptions) spiffeEnabled() bool {
+	return features.HubMutableFeatureGate.Enabled(ocmfeature.SPIFFERegistration) &&
+		slices.Contains(m.EnabledRegistrationDrivers, operatorv1.SPIFFEAuthType)
 }
 
 // AddFlags registers flags for manager
@@ -112,6 +133,12 @@ func (m *HubManagerOptions) AddFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&m.GRPCCAFile, "grpc-ca-file", m.GRPCCAFile, "ca file to sign client cert for grpc")
 	fs.StringVar(&m.GRPCCAKeyFile, "grpc-key-file", m.GRPCCAKeyFile, "ca key file to sign client cert for grpc")
 	fs.DurationVar(&m.GRPCSigningDuration, "grpc-signing-duration", m.GRPCSigningDuration, "The max length of duration signed certificates will be given.")
+	fs.DurationVar(&m.SPIFFEMaxSVIDLifetime, "spiffe-max-svid-lifetime", m.SPIFFEMaxSVIDLifetime,
+		"At least the longest SVID TTL SPIRE issues to OCM agents. A deleted cluster of the spiffe driver is held this long plus --spiffe-max-clock-skew.")
+	fs.StringSliceVar(&m.SPIFFEAutoApprovedIdentities, "spiffe-auto-approved-identities", m.SPIFFEAutoApprovedIdentities,
+		"SPIFFE IDs, with * for a whole path segment, whose clusters are accepted automatically with the ManagedClusterAutoApproval feature gate.")
+	fs.DurationVar(&m.SPIFFEMaxClockSkew, "spiffe-max-clock-skew", m.SPIFFEMaxClockSkew,
+		"The allowed clock difference between the hub and SPIRE.")
 	m.ImportOption.AddFlags(fs)
 }
 
@@ -203,6 +230,18 @@ func (m *HubManagerOptions) RunControllerManagerWithInformers(
 	workInformers workv1informers.SharedInformerFactory,
 	addOnInformers addoninformers.SharedInformerFactory,
 ) error {
+	// The spiffe deletion records, in the hub namespace. They follow the SPIFFERegistration
+	// feature gate, so they are watched whether or not the driver is listed.
+	recordNamespace := m.SPIFFERecordNamespace
+	if recordNamespace == "" {
+		recordNamespace = spiffe.RecordNamespace()
+	}
+	spiffeGateOn := features.HubMutableFeatureGate.Enabled(ocmfeature.SPIFFERegistration)
+	recordInformers := kubeinformers.NewSharedInformerFactoryWithOptions(kubeClient, 30*time.Minute,
+		kubeinformers.WithNamespace(recordNamespace),
+		kubeinformers.WithTweakListOptions(func(o *metav1.ListOptions) { o.LabelSelector = spiffe.DeletionRecordLabel }))
+	deletionRecords := spiffe.NewDeletionRecords(recordNamespace, recordInformers.Core().V1().ConfigMaps().Lister(), kubeClient)
+
 	var drivers []register.HubDriver
 	for _, enabledRegistrationDriver := range m.EnabledRegistrationDrivers {
 		switch enabledRegistrationDriver {
@@ -232,6 +271,12 @@ func (m *HubManagerOptions) RunControllerManagerWithInformers(
 				return err
 			}
 			drivers = append(drivers, grpcHubDriver)
+		case operatorv1.SPIFFEAuthType:
+			spiffeHubDriver, err := spiffedriver.NewHubDriver(m.SPIFFEAutoApprovedIdentities, deletionRecords)
+			if err != nil {
+				return err
+			}
+			drivers = append(drivers, spiffeHubDriver)
 		}
 	}
 	hubDriver := register.NewAggregatedHubDriver(drivers...)
@@ -316,6 +361,18 @@ func (m *HubManagerOptions) RunControllerManagerWithInformers(
 		addOnInformers.Addon().V1beta1().ManagedClusterAddOns(),
 	)
 
+	// The deletion records follow the feature gate: with it off, the controller only removes the
+	// finalizer. The records are cleaned up only while the driver is listed, because their
+	// lifetime comes from its settings.
+	spiffeDeletionRecords := spiffe.NewDeletionRecordController(
+		clusterClient, clusterInformers.Cluster().V1().ManagedClusters(), kubeClient, recordNamespace, spiffeGateOn)
+	var spiffeRecordCleanup factory.Controller
+	if m.spiffeEnabled() {
+		spiffeRecordCleanup = spiffe.NewDeletionRecordCleanupController(
+			kubeClient, recordInformers.Core().V1().ConfigMaps(), recordNamespace,
+			m.SPIFFEMaxSVIDLifetime, m.SPIFFEMaxClockSkew)
+	}
+
 	var defaultManagedClusterSetController, globalManagedClusterSetController factory.Controller
 	if features.HubMutableFeatureGate.Enabled(ocmfeature.DefaultClusterSet) {
 		defaultManagedClusterSetController = managedclusterset.NewDefaultManagedClusterSetController(
@@ -378,6 +435,9 @@ func (m *HubManagerOptions) RunControllerManagerWithInformers(
 	go clusterInformers.Start(ctx.Done())
 	go workInformers.Start(ctx.Done())
 	go kubeInformers.Start(ctx.Done())
+	if spiffeGateOn {
+		go recordInformers.Start(ctx.Done())
+	}
 	go addOnInformers.Start(ctx.Done())
 	if features.HubMutableFeatureGate.Enabled(ocmfeature.ClusterProfile) {
 		go clusterProfileInformers.Start(ctx.Done())
@@ -394,6 +454,10 @@ func (m *HubManagerOptions) RunControllerManagerWithInformers(
 	go clusterroleController.Run(ctx, 1)
 	go addOnHealthCheckController.Run(ctx, 1)
 	go addOnFeatureDiscoveryController.Run(ctx, 1)
+	go spiffeDeletionRecords.Run(ctx, 1)
+	if spiffeRecordCleanup != nil {
+		go spiffeRecordCleanup.Run(ctx, 1)
+	}
 	if features.HubMutableFeatureGate.Enabled(ocmfeature.DefaultClusterSet) {
 		go defaultManagedClusterSetController.Run(ctx, 1)
 		go globalManagedClusterSetController.Run(ctx, 1)

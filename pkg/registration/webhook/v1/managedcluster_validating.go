@@ -48,6 +48,10 @@ func (r *ManagedClusterWebhook) ValidateCreate(ctx context.Context, managedClust
 		}
 	}
 
+	if err := r.allowSPIFFEPin(nil, managedCluster, req.UserInfo); err != nil {
+		return nil, err
+	}
+
 	// check whether the request user has been allowed to set clusterset label
 	var clusterSetName string
 	if len(managedCluster.Labels) > 0 {
@@ -84,6 +88,10 @@ func (r *ManagedClusterWebhook) ValidateUpdate(
 				return nil, err
 			}
 		}
+	}
+
+	if err := r.allowSPIFFEPin(oldManagedCluster, newManagedCluster, req.UserInfo); err != nil {
+		return nil, err
 	}
 
 	// check whether the request user has been allowed to set clusterset label
@@ -123,6 +131,39 @@ func (r *ManagedClusterWebhook) validateManagedClusterObj(cluster v1.ManagedClus
 	}
 	if len(errs) != 0 {
 		return apierrors.NewBadRequest(operatorhelpers.NewMultiLineAggregate(errs).Error())
+	}
+	return nil
+}
+
+// spiffePinAnnotations say which trust domain a cluster's SPIFFE agents must be in and which
+// SPIFFE ID registered it. Only the hub gRPC server, which sets them from an agent's SVID, and
+// users who may accept the cluster can set or change them: an agent of another driver, which
+// updates its ManagedCluster on the kube-apiserver directly, can neither pin its cluster nor
+// move it.
+var spiffePinAnnotations = []string{v1.SPIFFETrustDomainAnnotationKey, v1.SPIFFERegisteredByAnnotationKey}
+
+// allowSPIFFEPin refuses a change of the SPIFFE pin annotations by anyone but the gRPC server and
+// users with managedclusters/accept. old is nil on create.
+func (r *ManagedClusterWebhook) allowSPIFFEPin(old, cluster *v1.ManagedCluster, userInfo authenticationv1.UserInfo) error {
+	changed := false
+	for _, key := range spiffePinAnnotations {
+		value, has := cluster.Annotations[key]
+		var oldValue string
+		oldHas := false
+		if old != nil {
+			oldValue, oldHas = old.Annotations[key]
+		}
+		if has != oldHas || value != oldValue {
+			changed = true
+		}
+	}
+	if !changed || (r.grpcServerUser != "" && userInfo.Username == r.grpcServerUser) {
+		return nil
+	}
+	if err := r.allowUpdateAcceptField(cluster.Name, userInfo); err != nil {
+		return apierrors.NewForbidden(v1.Resource("managedclusters/accept"), cluster.Name,
+			fmt.Errorf("only users who may accept cluster %q can set or change its %s and %s annotations",
+				cluster.Name, v1.SPIFFETrustDomainAnnotationKey, v1.SPIFFERegisteredByAnnotationKey))
 	}
 	return nil
 }

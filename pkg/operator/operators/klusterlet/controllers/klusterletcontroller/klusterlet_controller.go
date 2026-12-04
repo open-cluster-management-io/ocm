@@ -2,12 +2,14 @@ package klusterletcontroller
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/openshift/library-go/pkg/operator/resource/resourceapply"
+	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsclient "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -30,6 +32,7 @@ import (
 	"open-cluster-management.io/sdk-go/pkg/basecontroller/events"
 	"open-cluster-management.io/sdk-go/pkg/basecontroller/factory"
 	"open-cluster-management.io/sdk-go/pkg/patcher"
+	"open-cluster-management.io/sdk-go/pkg/spiffe/idtemplate"
 	sdktls "open-cluster-management.io/sdk-go/pkg/tls"
 
 	commonhelpers "open-cluster-management.io/ocm/pkg/common/helpers"
@@ -79,6 +82,7 @@ func buildClusterLabelsString(labels map[string]string) string {
 type klusterletController struct {
 	patcher                       patcher.Patcher[*operatorapiv1.Klusterlet, operatorapiv1.KlusterletSpec, operatorapiv1.KlusterletStatus]
 	klusterletLister              operatorlister.KlusterletLister
+	klusterletClient              operatorv1client.KlusterletInterface
 	kubeClient                    kubernetes.Interface
 	kubeVersion                   *version.Version
 	operatorNamespace             string
@@ -122,6 +126,7 @@ func NewKlusterletController(
 		patcher: patcher.NewPatcher[
 			*operatorapiv1.Klusterlet, operatorapiv1.KlusterletSpec, operatorapiv1.KlusterletStatus](klusterletClient),
 		klusterletLister:              klusterletInformer.Lister(),
+		klusterletClient:              klusterletClient,
 		kubeVersion:                   kubeVersion,
 		operatorNamespace:             operatorNamespace,
 		cache:                         resourceapply.NewResourceCache(),
@@ -269,6 +274,18 @@ type klusterletConfig struct {
 	// in Default mode.
 	RegistrationBind agentBindConfig
 	WorkBind         agentBindConfig
+
+	// The spiffe registration driver's settings. The agents' SPIFFE IDs are rendered from the
+	// Klusterlet's agentIDTemplate; only the roles of the install mode are set.
+	SPIFFEHubEndpoint         string
+	SPIFFEHubID               string
+	SPIFFEWorkloadAPISocket   string
+	SPIFFERegistrationAgentID string
+	SPIFFEWorkAgentID         string
+	SPIFFEKlusterletAgentID   string
+	// The registration agent renders add-on agents' IDs from these.
+	SPIFFETrustDomain          string
+	SPIFFEAddOnAgentIDTemplate string
 }
 
 // agentBindConfig is the server binding of one agent deployment.
@@ -349,6 +366,21 @@ func (n *klusterletController) sync(ctx context.Context, controllerContext facto
 		return err
 	}
 	klusterlet := originalKlusterlet.DeepCopy()
+
+	// The spiffe driver supports only the Default and Singleton modes. Refuse the hosted modes
+	// before anything is rendered, also when the CRD's validation was skipped (an older CRD).
+	// A deleting Klusterlet is left to the cleanup controller.
+	if klusterlet.DeletionTimestamp.IsZero() && usesSPIFFE(klusterlet) &&
+		!SPIFFESupportsInstallMode(klusterlet.Spec.DeployOption.Mode) {
+		meta.SetStatusCondition(&klusterlet.Status.Conditions, metav1.Condition{
+			Type: operatorapiv1.ConditionKlusterletApplied, Status: metav1.ConditionFalse,
+			Reason: ReasonSPIFFEInstallModeNotSupported,
+			Message: fmt.Sprintf("registrationDriver.authType spiffe supports only the Default and Singleton install modes, "+
+				"not %s", klusterlet.Spec.DeployOption.Mode),
+		})
+		_, err := n.patcher.PatchStatus(ctx, klusterlet, klusterlet.Status, originalKlusterlet.Status)
+		return err
+	}
 
 	resourceRequirements, err := helpers.ResourceRequirements(ctx, klusterlet)
 	if err != nil {
@@ -497,6 +529,22 @@ func (n *klusterletController) sync(ctx context.Context, controllerContext facto
 			}
 		}
 
+		if config.RegistrationDriver.AuthType == operatorapiv1.SPIFFEAuthType {
+			agentIDs, err := fillSPIFFEConfig(&config, klusterlet)
+			if err != nil {
+				// Render no agents with an identity the hub would refuse.
+				meta.SetStatusCondition(&klusterlet.Status.Conditions, metav1.Condition{
+					Type: operatorapiv1.ConditionKlusterletApplied, Status: metav1.ConditionFalse,
+					Reason: ReasonInvalidSPIFFEConfiguration, Message: err.Error()})
+				_, updatedErr := n.patcher.PatchStatus(ctx, klusterlet, klusterlet.Status, originalKlusterlet.Status)
+				return updatedErr
+			}
+			if klusterlet.Status.SPIFFE == nil {
+				klusterlet.Status.SPIFFE = &operatorapiv1.KlusterletSPIFFEStatus{}
+			}
+			klusterlet.Status.SPIFFE.AgentIDs = agentIDs
+		}
+
 		// include clusterClaimConfig info if it exists
 		if klusterlet.Spec.RegistrationConfiguration.ClusterClaimConfiguration != nil {
 			config.MaxCustomClusterClaims = int(klusterlet.Spec.RegistrationConfiguration.ClusterClaimConfiguration.MaxCustomClusterClaims)
@@ -561,6 +609,9 @@ func (n *klusterletController) sync(ctx context.Context, controllerContext facto
 			managedClusterClients: managedClusterClients,
 			recorder:              controllerContext.Recorder(),
 			cache:                 n.cache},
+		// The spiffe agent role policy. It never stops the pass: the agents are deployed whether
+		// or not it could be installed.
+		&spiffeAgentRolePolicyReconcile{managedClusterClients: managedClusterClients},
 		&managedReconcile{
 			managedClusterClients: managedClusterClients,
 			kubeClient:            n.kubeClient,
@@ -590,7 +641,10 @@ func (n *klusterletController) sync(ctx context.Context, controllerContext facto
 	for _, reconciler := range reconcilers {
 		var state reconcileState
 		klusterlet, state, err = reconciler.reconcile(ctx, klusterlet, config)
-		if err != nil {
+		var rqe commonhelpers.RequeueError
+		if stderrors.As(err, &rqe) {
+			controllerContext.Queue().AddAfter(klusterletName, rqe.RequeueTime)
+		} else if err != nil {
 			errs = append(errs, err)
 		}
 		if state == reconcileStop {
@@ -732,4 +786,97 @@ func serviceAccountName(suffix string, klusterlet *operatorapiv1.Klusterlet) str
 		return fmt.Sprintf("%s-work-sa", klusterlet.Name)
 	}
 	return fmt.Sprintf("%s-%s", klusterlet.Name, suffix)
+}
+
+// ReasonInvalidSPIFFEConfiguration is the reason of a false Applied condition when the spiffe
+// driver's settings can't produce valid agent SPIFFE IDs.
+const ReasonInvalidSPIFFEConfiguration = "InvalidSPIFFEConfiguration"
+
+// ReasonSPIFFEInstallModeNotSupported is the reason of a false Applied condition when a Klusterlet
+// uses the spiffe driver in a hosted mode.
+const ReasonSPIFFEInstallModeNotSupported = "SPIFFEInstallModeNotSupported"
+
+// SPIFFESupportsInstallMode tells whether the spiffe driver supports the install mode: Default
+// (also when unset) and Singleton. Hosted and SingletonHosted are not
+// supported: their agents would need a stored credential for the managed cluster.
+func SPIFFESupportsInstallMode(mode operatorapiv1.InstallMode) bool {
+	return mode == "" || mode == operatorapiv1.InstallModeDefault || mode == operatorapiv1.InstallModeSingleton
+}
+
+func usesSPIFFE(klusterlet *operatorapiv1.Klusterlet) bool {
+	return klusterlet.Spec.RegistrationConfiguration != nil &&
+		klusterlet.Spec.RegistrationConfiguration.RegistrationDriver.AuthType == operatorapiv1.SPIFFEAuthType
+}
+
+// fillSPIFFEConfig fills the spiffe settings and renders each agent's SPIFFE ID from the
+// Klusterlet's agentIDTemplate. {trustDomain} is the agents' trust domain (spiffe.trustDomain, or
+// the trust domain of hubSPIFFEID), {cluster} the cluster name, {role} the agent's role, and
+// {namespace} the namespace the agent pods run in. It returns the IDs for status.spiffe.agentIDs.
+func fillSPIFFEConfig(config *klusterletConfig, klusterlet *operatorapiv1.Klusterlet) ([]operatorapiv1.SPIFFEAgentID, error) {
+	c := klusterlet.Spec.RegistrationConfiguration.RegistrationDriver.SPIFFE
+	if c == nil {
+		return nil, fmt.Errorf("spiffe is required when authType is spiffe")
+	}
+	if klusterlet.Spec.ClusterName == "" {
+		return nil, fmt.Errorf("clusterName is required when authType is spiffe")
+	}
+	// MultipleHubs chooses among bootstrap kubeconfig Secrets, which this driver doesn't have. The
+	// CRD refuses it; a Klusterlet created under an older CRD may have it.
+	if t := klusterlet.Spec.RegistrationConfiguration.BootstrapKubeConfigs.Type; t != "" && t != operatorapiv1.None {
+		return nil, fmt.Errorf("bootstrapKubeConfigs.type must be None when authType is spiffe, not %s", t)
+	}
+	hubID, err := spiffeid.FromString(c.HubSPIFFEID)
+	if err != nil {
+		return nil, fmt.Errorf("hubSPIFFEID %q: %w", c.HubSPIFFEID, err)
+	}
+	trustDomain := c.TrustDomain
+	if trustDomain == "" {
+		trustDomain = hubID.TrustDomain().Name()
+	}
+	agentTmpl, err := idtemplate.Compile(idtemplate.KindAgent, c.GetAgentIDTemplate())
+	if err != nil {
+		return nil, err
+	}
+	addOnTmpl, err := idtemplate.Compile(idtemplate.KindAddOnAgent, c.GetAddOnAgentIDTemplate())
+	if err != nil {
+		return nil, err
+	}
+	if idtemplate.Overlaps(agentTmpl, addOnTmpl) {
+		return nil, fmt.Errorf("agentIDTemplate %q and addOnAgentIDTemplate %q can match the same SPIFFE ID", agentTmpl, addOnTmpl)
+	}
+
+	roles := []string{"registration", "work"}
+	if helpers.IsSingleton(klusterlet.Spec.DeployOption.Mode) {
+		roles = []string{"klusterlet"}
+	}
+	var ids []operatorapiv1.SPIFFEAgentID
+	for _, role := range roles {
+		id, err := agentTmpl.Render(trustDomain, map[string]string{
+			idtemplate.Cluster:   klusterlet.Spec.ClusterName,
+			idtemplate.Role:      role,
+			idtemplate.Namespace: config.AgentNamespace,
+		})
+		if err != nil {
+			return nil, err
+		}
+		ids = append(ids, operatorapiv1.SPIFFEAgentID{Role: role, SPIFFEID: id.String()})
+		switch role {
+		case "registration":
+			config.SPIFFERegistrationAgentID = id.String()
+		case "work":
+			config.SPIFFEWorkAgentID = id.String()
+		case "klusterlet":
+			config.SPIFFEKlusterletAgentID = id.String()
+		}
+	}
+
+	config.SPIFFETrustDomain = trustDomain
+	config.SPIFFEAddOnAgentIDTemplate = addOnTmpl.String()
+	config.SPIFFEHubEndpoint = c.HubEndpoint
+	config.SPIFFEHubID = hubID.String()
+	config.SPIFFEWorkloadAPISocket = c.WorkloadAPISocket
+	if config.SPIFFEWorkloadAPISocket == "" {
+		config.SPIFFEWorkloadAPISocket = "unix:///spiffe-workload-api/spire-agent.sock"
+	}
+	return ids, nil
 }
