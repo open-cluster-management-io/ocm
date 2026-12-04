@@ -5,7 +5,6 @@ import (
 	"embed"
 	"fmt"
 	"io/fs"
-	"path/filepath"
 	"strings"
 
 	"helm.sh/helm/v3/pkg/chart"
@@ -122,11 +121,13 @@ func getFiles(manifestFS embed.FS) ([]string, error) {
 	return res, err
 }
 
+// stripPrefix removes chartPrefix from an embed.FS path. embed.FS paths always
+// use "/" as the separator, on every OS, so filepath.Separator must not be used.
 func stripPrefix(chartPrefix, path string) string {
-	prefixNoPathSeparatorSuffix := strings.TrimSuffix(chartPrefix, string(filepath.Separator))
-	chartPrefixLen := len(strings.Split(prefixNoPathSeparatorSuffix, string(filepath.Separator)))
-	pathValues := strings.Split(path, string(filepath.Separator))
-	return strings.Join(pathValues[chartPrefixLen:], string(filepath.Separator))
+	prefixNoPathSeparatorSuffix := strings.TrimSuffix(chartPrefix, "/")
+	chartPrefixLen := len(strings.Split(prefixNoPathSeparatorSuffix, "/"))
+	pathValues := strings.Split(path, "/")
+	return strings.Join(pathValues[chartPrefixLen:], "/")
 }
 
 func LoadChart(chartFS embed.FS, chartPrefix string, logger klog.Logger) (*chart.Chart, error) {
