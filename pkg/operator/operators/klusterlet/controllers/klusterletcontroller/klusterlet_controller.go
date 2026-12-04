@@ -262,6 +262,7 @@ type klusterletConfig struct {
 	NetworkPoliciesEnabled bool
 	TLSMinVersion          string
 	TLSCipherSuites        string
+	TLSGroups              string
 
 	// AgentBind is the server binding of the singleton klusterlet-agent.
 	AgentBind agentBindConfig
@@ -638,10 +639,14 @@ func (n *klusterletController) populateTLSConfig(ctx context.Context, config *kl
 	if len(tlsCfg.CipherSuites) > 0 {
 		config.TLSCipherSuites = sdktls.CipherSuitesToString(tlsCfg.CipherSuites)
 	}
+	if len(tlsCfg.Groups) > 0 {
+		config.TLSGroups = sdktls.GroupsToString(tlsCfg.Groups)
+	}
 
 	logger.V(2).Info("Loaded TLS configuration from ConfigMap",
 		"tlsMinVersion", config.TLSMinVersion,
-		"tlsCipherSuites", config.TLSCipherSuites)
+		"tlsCipherSuites", config.TLSCipherSuites,
+		"tlsGroups", config.TLSGroups)
 	return nil
 }
 

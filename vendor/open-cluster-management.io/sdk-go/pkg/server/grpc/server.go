@@ -119,6 +119,12 @@ func (b *GRPCServer) Run(ctx context.Context) error {
 		tlsConfig.CipherSuites = b.options.cipherSuiteIDs
 	}
 
+	// Named groups (key exchange groups) restrict the groups offered for the
+	// handshake; the Go runtime ignores groups it does not support.
+	if len(b.options.curveIDs) > 0 {
+		tlsConfig.CurvePreferences = b.options.curveIDs
+	}
+
 	if b.options.ClientCAFile != "" {
 		certPool := x509.NewCertPool()
 		caPEM, err := os.ReadFile(b.options.ClientCAFile)

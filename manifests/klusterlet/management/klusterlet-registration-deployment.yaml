@@ -146,6 +146,9 @@ spec:
           {{if .TLSCipherSuites}}
           - "--tls-cipher-suites={{ .TLSCipherSuites }}"
           {{end}}
+          {{if .TLSGroups}}
+          - "--tls-groups={{ .TLSGroups }}"
+          {{end}}
           {{if ne .RegistrationBind.HealthProbePort 8443}}
           - "--health-port={{ .RegistrationBind.HealthProbePort }}"
           {{end}}

@@ -1471,13 +1471,29 @@ func TestSyncDeployWithTLSConfig(t *testing.T) {
 		name            string
 		tlsMinVersion   string
 		tlsCipherSuites string
+		tlsGroups       string
 		wantMinVersion  bool
 		wantCiphers     bool
+		wantGroups      bool
 	}{
 		{
 			name:           "no TLS config — flags absent",
 			wantMinVersion: false,
 			wantCiphers:    false,
+		},
+		{
+			name:       "tls-groups only",
+			tlsGroups:  "x25519,secp256r1",
+			wantGroups: true,
+		},
+		{
+			name:            "all three TLS flags",
+			tlsMinVersion:   "VersionTLS13",
+			tlsCipherSuites: "TLS_AES_256_GCM_SHA384",
+			tlsGroups:       "x25519",
+			wantMinVersion:  true,
+			wantCiphers:     true,
+			wantGroups:      true,
 		},
 		{
 			name:           "tls-min-version only",
@@ -1515,6 +1531,7 @@ func TestSyncDeployWithTLSConfig(t *testing.T) {
 			tc := newTestController(t, clusterManager)
 			tc.clusterManagerController.tlsMinVersion = c.tlsMinVersion
 			tc.clusterManagerController.tlsCipherSuites = c.tlsCipherSuites
+			tc.clusterManagerController.tlsGroups = c.tlsGroups
 
 			clusterManagerNamespace := helpers.ClusterManagerNamespace(clusterManager.Name, clusterManager.Spec.DeployOption.Mode)
 			cd := setDeployment(clusterManager.Name, clusterManagerNamespace)
@@ -1553,6 +1570,7 @@ func TestSyncDeployWithTLSConfig(t *testing.T) {
 				args := d.Spec.Template.Spec.Containers[0].Args
 				hasMinVersion := containsArg(args, "--tls-min-version=")
 				hasCiphers := containsArg(args, "--tls-cipher-suites=")
+				hasGroups := containsArg(args, "--tls-groups=")
 
 				if hasMinVersion != c.wantMinVersion {
 					t.Errorf("deployment %q: wantMinVersion=%v but hasMinVersion=%v (args: %v)",
@@ -1561,6 +1579,10 @@ func TestSyncDeployWithTLSConfig(t *testing.T) {
 				if hasCiphers != c.wantCiphers {
 					t.Errorf("deployment %q: wantCiphers=%v but hasCiphers=%v (args: %v)",
 						name, c.wantCiphers, hasCiphers, args)
+				}
+				if hasGroups != c.wantGroups {
+					t.Errorf("deployment %q: wantGroups=%v but hasGroups=%v (args: %v)",
+						name, c.wantGroups, hasGroups, args)
 				}
 			}
 		})
@@ -1679,6 +1701,7 @@ func TestSyncDeployWithTLSConfigGRPC(t *testing.T) {
 	tc := newTestController(t, clusterManager)
 	tc.clusterManagerController.tlsMinVersion = "VersionTLS13"
 	tc.clusterManagerController.tlsCipherSuites = "TLS_AES_256_GCM_SHA384"
+	tc.clusterManagerController.tlsGroups = "x25519,secp256r1"
 
 	clusterManagerNamespace := helpers.ClusterManagerNamespace(
 		clusterManager.Name, clusterManager.Spec.DeployOption.Mode)
@@ -1718,6 +1741,9 @@ func TestSyncDeployWithTLSConfigGRPC(t *testing.T) {
 	}
 	if !containsArg(args, "--tls-cipher-suites=TLS_AES_256_GCM_SHA384") {
 		t.Errorf("gRPC server deployment missing --tls-cipher-suites flag (args: %v)", args)
+	}
+	if !containsArg(args, "--tls-groups=x25519,secp256r1") {
+		t.Errorf("gRPC server deployment missing --tls-groups flag (args: %v)", args)
 	}
 }
 

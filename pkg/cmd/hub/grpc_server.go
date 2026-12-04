@@ -39,6 +39,7 @@ func grpcStartFunc(opts *commonoptions.Options, grpcServerOpts *grpcopts.GRPCSer
 	return func(ctx context.Context, cc *controllercmd.ControllerContext) error {
 		grpcServerOpts.TLSMinVersionOverride = opts.TLSMinVersion
 		grpcServerOpts.TLSCipherSuitesOverride = opts.TLSCipherSuites
+		grpcServerOpts.TLSGroupsOverride = opts.TLSGroups
 		return grpcServerOpts.Run(ctx, cc)
 	}
 }

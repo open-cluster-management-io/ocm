@@ -109,7 +109,9 @@ func (o *Options) RunClusterManagerOperator(ctx context.Context, controllerConte
 	}
 	tlsMinVersion := tlslib.VersionToString(currentTLSConfig.MinVersion)
 	tlsCipherSuites := tlslib.CipherSuitesToString(currentTLSConfig.CipherSuites)
-	logger.Info("TLS configuration loaded", "minVersion", tlsMinVersion, "cipherSuites", tlsCipherSuites)
+	tlsGroups := tlslib.GroupsToString(currentTLSConfig.Groups)
+	logger.Info("TLS configuration loaded", "minVersion", tlsMinVersion,
+		"cipherSuites", tlsCipherSuites, "groups", tlsGroups)
 
 	clusterManagerController := clustermanagercontroller.NewClusterManagerController(
 		kubeClient,
@@ -126,6 +128,7 @@ func (o *Options) RunClusterManagerOperator(ctx context.Context, controllerConte
 		imagePullSecretNameFromOptions(o),
 		tlsMinVersion,
 		tlsCipherSuites,
+		tlsGroups,
 	)
 
 	statusController := clustermanagerstatuscontroller.NewClusterManagerStatusController(

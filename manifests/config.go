@@ -59,6 +59,7 @@ type HubConfig struct {
 	// TLS configuration injected into all managed hub component deployments
 	TLSMinVersion   string
 	TLSCipherSuites string
+	TLSGroups       string
 
 	NetworkPoliciesEnabled bool
 }

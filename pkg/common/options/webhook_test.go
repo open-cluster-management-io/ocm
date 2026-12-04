@@ -30,7 +30,7 @@ func TestWebhookOptions_AddFlags(t *testing.T) {
 	flags := pflag.NewFlagSet("test", pflag.ContinueOnError)
 	opts.AddFlags(flags)
 
-	if err := flags.Parse([]string{"--port=8443", "--certdir=/tmp/certs"}); err != nil {
+	if err := flags.Parse([]string{"--port=8443", "--certdir=/tmp/certs", "--tls-groups=x25519,secp256r1"}); err != nil {
 		t.Fatalf("failed to parse flags: %v", err)
 	}
 
@@ -39,6 +39,9 @@ func TestWebhookOptions_AddFlags(t *testing.T) {
 	}
 	if opts.CertDir != "/tmp/certs" {
 		t.Errorf("expected certdir /tmp/certs, but got %s", opts.CertDir)
+	}
+	if opts.TLSGroups != "x25519,secp256r1" {
+		t.Errorf("expected tls-groups x25519,secp256r1, but got %s", opts.TLSGroups)
 	}
 }
 

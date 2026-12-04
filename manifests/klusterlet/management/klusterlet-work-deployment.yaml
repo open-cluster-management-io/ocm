@@ -124,6 +124,9 @@ spec:
           {{if .TLSCipherSuites}}
           - "--tls-cipher-suites={{ .TLSCipherSuites }}"
           {{end}}
+          {{if .TLSGroups}}
+          - "--tls-groups={{ .TLSGroups }}"
+          {{end}}
           {{if ne .WorkBind.HealthProbePort 8443}}
           - "--health-port={{ .WorkBind.HealthProbePort }}"
           {{end}}
