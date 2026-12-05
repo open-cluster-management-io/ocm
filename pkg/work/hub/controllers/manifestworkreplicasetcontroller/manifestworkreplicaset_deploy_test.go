@@ -2042,6 +2042,9 @@ func TestClusterRolloutStatusFunc(t *testing.T) {
 	mwrSet := helpertest.CreateTestManifestWorkReplicaSet("mwrSet-test", "default", "place-test")
 	now := metav1.Now()
 	creationTime := metav1.NewTime(now.Add(-5 * time.Minute))
+	appliedTime := metav1.NewTime(now.Add(-4 * time.Minute))
+	// prevGenTime is when an earlier generation was applied, long before the spec update.
+	prevGenTime := metav1.NewTime(now.Add(-2 * time.Hour))
 
 	tests := []struct {
 		name                   string
@@ -2050,7 +2053,7 @@ func TestClusterRolloutStatusFunc(t *testing.T) {
 		expectedLastTransition *metav1.Time
 	}{
 		{
-			name: "no progressing condition - should return ToApply",
+			name: "no conditions at all - should return ToApply",
 			manifestWork: &workapiv1.ManifestWork{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:              "test-mw",
@@ -2064,6 +2067,144 @@ func TestClusterRolloutStatusFunc(t *testing.T) {
 			},
 			expectedStatus:         clustersdkv1alpha1.ToApply,
 			expectedLastTransition: nil,
+		},
+		{
+			// An agent that has finished reconciling reports Applied and Available only. The
+			// resources became available after they were applied, so soak time starts then.
+			name: "applied and available but no progressing condition - should return Succeeded since available",
+			manifestWork: &workapiv1.ManifestWork{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "test-mw",
+					Namespace:         "cls1",
+					Generation:        1,
+					CreationTimestamp: creationTime,
+				},
+				Status: workapiv1.ManifestWorkStatus{
+					Conditions: []metav1.Condition{
+						{
+							Type:               workapiv1.WorkApplied,
+							Status:             metav1.ConditionTrue,
+							ObservedGeneration: 1,
+							LastTransitionTime: appliedTime,
+							Reason:             "Applied",
+						},
+						{
+							Type:               workapiv1.WorkAvailable,
+							Status:             metav1.ConditionTrue,
+							ObservedGeneration: 1,
+							LastTransitionTime: now,
+							Reason:             "Available",
+						},
+					},
+				},
+			},
+			expectedStatus:         clustersdkv1alpha1.Succeeded,
+			expectedLastTransition: &now,
+		},
+		{
+			// Applied stayed True across the spec update, so it still carries the previous
+			// generation's timestamp. The progress deadline must start when the update made
+			// the resources unavailable, not from that older apply.
+			name: "applied with older timestamp and not available, no progressing condition - should return Progressing since unavailable",
+			manifestWork: &workapiv1.ManifestWork{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "test-mw",
+					Namespace:         "cls1",
+					Generation:        2,
+					CreationTimestamp: creationTime,
+				},
+				Status: workapiv1.ManifestWorkStatus{
+					Conditions: []metav1.Condition{
+						{
+							Type:               workapiv1.WorkApplied,
+							Status:             metav1.ConditionTrue,
+							ObservedGeneration: 2,
+							LastTransitionTime: appliedTime,
+							Reason:             "AppliedManifestWorkComplete",
+						},
+						{
+							Type:               workapiv1.WorkAvailable,
+							Status:             metav1.ConditionFalse,
+							ObservedGeneration: 2,
+							LastTransitionTime: now,
+							Reason:             "ResourcesNotAvailable",
+						},
+					},
+				},
+			},
+			expectedStatus:         clustersdkv1alpha1.Progressing,
+			expectedLastTransition: &now,
+		},
+		{
+			name: "degraded but no progressing condition - should return Failed",
+			manifestWork: &workapiv1.ManifestWork{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "test-mw",
+					Namespace:         "cls1",
+					Generation:        1,
+					CreationTimestamp: creationTime,
+				},
+				Status: workapiv1.ManifestWorkStatus{
+					Conditions: []metav1.Condition{
+						{
+							Type:               workapiv1.WorkApplied,
+							Status:             metav1.ConditionTrue,
+							ObservedGeneration: 1,
+							LastTransitionTime: now,
+							Reason:             "Applied",
+						},
+						{
+							Type:               workapiv1.WorkDegraded,
+							Status:             metav1.ConditionTrue,
+							ObservedGeneration: 1,
+							LastTransitionTime: now,
+							Reason:             "Degraded",
+						},
+					},
+				},
+			},
+			expectedStatus:         clustersdkv1alpha1.Failed,
+			expectedLastTransition: &now,
+		},
+		{
+			// Applied kept its timestamp through the Degraded period, so soak time must start
+			// from the recovery, not from Applied.
+			name: "recovered from degraded with no progressing condition - should return Succeeded since recovery",
+			manifestWork: &workapiv1.ManifestWork{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "test-mw",
+					Namespace:         "cls1",
+					Generation:        1,
+					CreationTimestamp: creationTime,
+				},
+				Status: workapiv1.ManifestWorkStatus{
+					Conditions: []metav1.Condition{
+						{
+							Type:               workapiv1.WorkApplied,
+							Status:             metav1.ConditionTrue,
+							ObservedGeneration: 1,
+							LastTransitionTime: appliedTime,
+							Reason:             "Applied",
+						},
+						{
+							Type:               workapiv1.WorkAvailable,
+							Status:             metav1.ConditionTrue,
+							ObservedGeneration: 1,
+							LastTransitionTime: appliedTime,
+							Reason:             "Available",
+						},
+						{
+							Type:               workapiv1.WorkDegraded,
+							Status:             metav1.ConditionFalse,
+							ObservedGeneration: 1,
+							LastTransitionTime: now,
+							Reason:             "Recovered",
+						},
+					},
+				},
+			},
+			expectedStatus:         clustersdkv1alpha1.Succeeded,
+			expectedLastTransition: &now,
 		},
 		{
 			name: "progressing condition with unobserved generation - should return ToApply",
@@ -2190,7 +2331,9 @@ func TestClusterRolloutStatusFunc(t *testing.T) {
 			expectedLastTransition: &now,
 		},
 		{
-			name: "progressing false - should return Succeeded",
+			// Succeeded requires Available, so an applied work with no Available condition
+			// is still rolling out.
+			name: "progressing false but not available - should return Progressing",
 			manifestWork: &workapiv1.ManifestWork{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:              "test-mw",
@@ -2217,11 +2360,130 @@ func TestClusterRolloutStatusFunc(t *testing.T) {
 					},
 				},
 			},
+			expectedStatus:         clustersdkv1alpha1.Progressing,
+			expectedLastTransition: &now,
+		},
+		{
+			name: "progressing false and available - should return Succeeded",
+			manifestWork: &workapiv1.ManifestWork{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "test-mw",
+					Namespace:         "cls1",
+					Generation:        2,
+					CreationTimestamp: creationTime,
+				},
+				Status: workapiv1.ManifestWorkStatus{
+					Conditions: []metav1.Condition{
+						{
+							Type:               workapiv1.WorkApplied,
+							Status:             metav1.ConditionTrue,
+							ObservedGeneration: 2,
+							LastTransitionTime: now,
+							Reason:             "Applied",
+						},
+						{
+							Type:               workapiv1.WorkProgressing,
+							Status:             metav1.ConditionFalse,
+							ObservedGeneration: 2,
+							LastTransitionTime: now,
+							Reason:             "Completed",
+						},
+						{
+							Type:               workapiv1.WorkAvailable,
+							Status:             metav1.ConditionTrue,
+							ObservedGeneration: 2,
+							LastTransitionTime: now,
+							Reason:             "Available",
+						},
+					},
+				},
+			},
 			expectedStatus:         clustersdkv1alpha1.Succeeded,
 			expectedLastTransition: &now,
 		},
 		{
-			name: "progressing false with degraded true - should return Succeeded",
+			// Progressing settled earlier, but the work only became available now, so soak time
+			// must start from Available.
+			name: "progressing false and available later - should return Succeeded since available",
+			manifestWork: &workapiv1.ManifestWork{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "test-mw",
+					Namespace:         "cls1",
+					Generation:        2,
+					CreationTimestamp: creationTime,
+				},
+				Status: workapiv1.ManifestWorkStatus{
+					Conditions: []metav1.Condition{
+						{
+							Type:               workapiv1.WorkApplied,
+							Status:             metav1.ConditionTrue,
+							ObservedGeneration: 2,
+							LastTransitionTime: appliedTime,
+							Reason:             "Applied",
+						},
+						{
+							Type:               workapiv1.WorkProgressing,
+							Status:             metav1.ConditionFalse,
+							ObservedGeneration: 2,
+							LastTransitionTime: appliedTime,
+							Reason:             "Completed",
+						},
+						{
+							Type:               workapiv1.WorkAvailable,
+							Status:             metav1.ConditionTrue,
+							ObservedGeneration: 2,
+							LastTransitionTime: now,
+							Reason:             "Available",
+						},
+					},
+				},
+			},
+			expectedStatus:         clustersdkv1alpha1.Succeeded,
+			expectedLastTransition: &now,
+		},
+		{
+			// Progressing settled earlier and the work became unavailable later. The progress
+			// deadline must start from the Available change, or the cluster times out at once.
+			name: "progressing false and unavailable later - should return Progressing since unavailable",
+			manifestWork: &workapiv1.ManifestWork{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "test-mw",
+					Namespace:         "cls1",
+					Generation:        2,
+					CreationTimestamp: creationTime,
+				},
+				Status: workapiv1.ManifestWorkStatus{
+					Conditions: []metav1.Condition{
+						{
+							Type:               workapiv1.WorkApplied,
+							Status:             metav1.ConditionTrue,
+							ObservedGeneration: 2,
+							LastTransitionTime: appliedTime,
+							Reason:             "Applied",
+						},
+						{
+							Type:               workapiv1.WorkProgressing,
+							Status:             metav1.ConditionFalse,
+							ObservedGeneration: 2,
+							LastTransitionTime: appliedTime,
+							Reason:             "Completed",
+						},
+						{
+							Type:               workapiv1.WorkAvailable,
+							Status:             metav1.ConditionFalse,
+							ObservedGeneration: 2,
+							LastTransitionTime: now,
+							Reason:             "ResourcesNotAvailable",
+						},
+					},
+				},
+			},
+			expectedStatus:         clustersdkv1alpha1.Progressing,
+			expectedLastTransition: &now,
+		},
+		{
+			// Degraded is terminal regardless of Progressing, so maxFailures can see it.
+			name: "progressing false with degraded true - should return Failed",
 			manifestWork: &workapiv1.ManifestWork{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:              "test-mw",
@@ -2255,7 +2517,7 @@ func TestClusterRolloutStatusFunc(t *testing.T) {
 					},
 				},
 			},
-			expectedStatus:         clustersdkv1alpha1.Succeeded,
+			expectedStatus:         clustersdkv1alpha1.Failed,
 			expectedLastTransition: &now,
 		},
 		{
@@ -2290,7 +2552,49 @@ func TestClusterRolloutStatusFunc(t *testing.T) {
 			expectedLastTransition: &now,
 		},
 		{
-			name: "WorkApplied Status=False with current generation - should return ToApply",
+			// Condition rules aggregate Progressing to Unknown when a resource's state cannot be
+			// read, so Available=True alone must not advance the rollout.
+			name: "progressing unknown and available - should return Progressing",
+			manifestWork: &workapiv1.ManifestWork{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "test-mw",
+					Namespace:         "cls1",
+					Generation:        2,
+					CreationTimestamp: creationTime,
+				},
+				Status: workapiv1.ManifestWorkStatus{
+					Conditions: []metav1.Condition{
+						{
+							Type:               workapiv1.WorkApplied,
+							Status:             metav1.ConditionTrue,
+							ObservedGeneration: 2,
+							LastTransitionTime: now,
+							Reason:             "Applied",
+						},
+						{
+							Type:               workapiv1.WorkProgressing,
+							Status:             metav1.ConditionUnknown,
+							ObservedGeneration: 2,
+							LastTransitionTime: now,
+							Reason:             "ConditionRulesAggregated",
+						},
+						{
+							Type:               workapiv1.WorkAvailable,
+							Status:             metav1.ConditionTrue,
+							ObservedGeneration: 2,
+							LastTransitionTime: now,
+							Reason:             "ResourcesAvailable",
+						},
+					},
+				},
+			},
+			expectedStatus:         clustersdkv1alpha1.Progressing,
+			expectedLastTransition: &now,
+		},
+		{
+			// The agent observed this spec and could not apply it, so the work has failed
+			// rather than being still pending.
+			name: "WorkApplied Status=False with current generation - should return Failed",
 			manifestWork: &workapiv1.ManifestWork{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:              "test-mw",
@@ -2317,8 +2621,8 @@ func TestClusterRolloutStatusFunc(t *testing.T) {
 					},
 				},
 			},
-			expectedStatus:         clustersdkv1alpha1.ToApply,
-			expectedLastTransition: nil,
+			expectedStatus:         clustersdkv1alpha1.Failed,
+			expectedLastTransition: &now,
 		},
 		{
 			name: "WorkApplied Status=Unknown with current generation - should return ToApply",
@@ -2412,6 +2716,73 @@ func TestClusterRolloutStatusFunc(t *testing.T) {
 			},
 			expectedStatus:         clustersdkv1alpha1.ToApply,
 			expectedLastTransition: nil,
+		},
+		{
+			// Known limitation: Applied stayed True across the spec update, so the agent kept
+			// its earlier timestamp, and Available has not observed the new generation yet.
+			// The progress deadline starts from the earlier generation's time.
+			name: "stale timestamps, available not yet observed, no progressing condition - should return Progressing from earlier generation time",
+			manifestWork: &workapiv1.ManifestWork{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "test-mw",
+					Namespace:         "cls1",
+					Generation:        2,
+					CreationTimestamp: creationTime,
+				},
+				Status: workapiv1.ManifestWorkStatus{
+					Conditions: []metav1.Condition{
+						{
+							Type:               workapiv1.WorkApplied,
+							Status:             metav1.ConditionTrue,
+							ObservedGeneration: 2,
+							LastTransitionTime: prevGenTime,
+							Reason:             "AppliedManifestWorkComplete",
+						},
+						{
+							Type:               workapiv1.WorkAvailable,
+							Status:             metav1.ConditionTrue,
+							ObservedGeneration: 1,
+							LastTransitionTime: prevGenTime,
+							Reason:             "ResourcesAvailable",
+						},
+					},
+				},
+			},
+			expectedStatus:         clustersdkv1alpha1.Progressing,
+			expectedLastTransition: &prevGenTime,
+		},
+		{
+			// Known limitation: Applied and Available both stayed True across the spec update,
+			// so soak time for the update starts from the earlier generation's time.
+			name: "stale timestamps, available for new generation, no progressing condition - should return Succeeded from earlier generation time",
+			manifestWork: &workapiv1.ManifestWork{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "test-mw",
+					Namespace:         "cls1",
+					Generation:        2,
+					CreationTimestamp: creationTime,
+				},
+				Status: workapiv1.ManifestWorkStatus{
+					Conditions: []metav1.Condition{
+						{
+							Type:               workapiv1.WorkApplied,
+							Status:             metav1.ConditionTrue,
+							ObservedGeneration: 2,
+							LastTransitionTime: prevGenTime,
+							Reason:             "AppliedManifestWorkComplete",
+						},
+						{
+							Type:               workapiv1.WorkAvailable,
+							Status:             metav1.ConditionTrue,
+							ObservedGeneration: 2,
+							LastTransitionTime: prevGenTime,
+							Reason:             "ResourcesAvailable",
+						},
+					},
+				},
+			},
+			expectedStatus:         clustersdkv1alpha1.Succeeded,
+			expectedLastTransition: &prevGenTime,
 		},
 	}
 
@@ -2520,7 +2891,7 @@ func TestShouldReturnToApply(t *testing.T) {
 			description:  "When Applied condition is False, work failed to apply",
 		},
 		{
-			name:       "progressing condition is nil - should return true",
+			name:       "progressing condition is nil - should return false",
 			generation: generation,
 			appliedCond: &metav1.Condition{
 				Type:               workapiv1.WorkApplied,
@@ -2530,8 +2901,8 @@ func TestShouldReturnToApply(t *testing.T) {
 			},
 			progressCond: nil,
 			degradedCond: nil,
-			expected:     true,
-			description:  "When Progressing condition doesn't exist, work hasn't been reconciled by agent yet",
+			expected:     false,
+			description:  "Progressing is optional, so an applied work without it has settled and is not ToApply",
 		},
 		{
 			name:       "progressing condition has stale generation - should return true",
