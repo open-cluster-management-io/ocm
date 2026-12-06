@@ -1794,3 +1794,29 @@ func assertClusterNames(t *testing.T, clusters []*clusterapiv1.ManagedCluster, e
 		t.Errorf("expected clusters %v, but got %v", expected.List(), actual.List())
 	}
 }
+
+func TestCalculateLength(t *testing.T) {
+	cases := []struct {
+		name  string
+		value intstr.IntOrString
+		total int
+		want  int
+	}{
+		{name: "20% of 100", value: intstr.FromString("20%"), total: 100, want: 20},
+		{name: "7% of 100", value: intstr.FromString("7%"), total: 100, want: 7},
+		{name: "28% of 25", value: intstr.FromString("28%"), total: 25, want: 7},
+		{name: "25% of 10 rounds up", value: intstr.FromString("25%"), total: 10, want: 3},
+		{name: "integer value", value: intstr.FromInt32(3), total: 10, want: 3},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, status := calculateLength(&c.value, c.total)
+			if status.IsError() {
+				t.Fatalf("unexpected error: %v", status.AsError())
+			}
+			if got != c.want {
+				t.Errorf("expected %d, but got %d", c.want, got)
+			}
+		})
+	}
+}

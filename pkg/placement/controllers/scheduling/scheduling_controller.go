@@ -729,7 +729,7 @@ func calculateLength(intOrStr *intstr.IntOrString, total int) (int, *framework.S
 				msg := fmt.Sprintf("%v invalid type: string is not a percentage", intOrStr)
 				return length, framework.NewStatus("", framework.Misconfigured, msg)
 			}
-			length = int(math.Ceil(f / 100 * float64(total)))
+			length = int(math.Ceil(f * float64(total) / 100))
 		} else {
 			msg := fmt.Sprintf("%v invalid type: string is not a percentage", intOrStr)
 			return length, framework.NewStatus("", framework.Misconfigured, msg)
