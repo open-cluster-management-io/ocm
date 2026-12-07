@@ -660,3 +660,23 @@ func output(t *testing.T, name string, objects [][]byte) {
 		}
 	}
 }
+
+// embed.FS paths always use "/", so stripPrefix must give the same result on
+// every OS. On Windows it used to split on filepath.Separator ("\") and return
+// "" for every file, which made LoadChart fail with "Chart.yaml file is missing".
+func TestStripPrefix(t *testing.T) {
+	cases := []struct {
+		prefix, path, want string
+	}{
+		{"cluster-manager", "cluster-manager/Chart.yaml", "Chart.yaml"},
+		{"cluster-manager/", "cluster-manager/Chart.yaml", "Chart.yaml"},
+		{"cluster-manager", "cluster-manager/templates/operator.yaml", "templates/operator.yaml"},
+		{"klusterlet", "klusterlet/crds/0000_00_operator.open-cluster-management.io_klusterlets.crd.yaml",
+			"crds/0000_00_operator.open-cluster-management.io_klusterlets.crd.yaml"},
+	}
+	for _, c := range cases {
+		if got := stripPrefix(c.prefix, c.path); got != c.want {
+			t.Errorf("stripPrefix(%q, %q) = %q, want %q", c.prefix, c.path, got, c.want)
+		}
+	}
+}
