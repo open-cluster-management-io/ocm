@@ -201,7 +201,7 @@ spec:
             - -vr
             - /usr/local/aws-cli/v2/current/dist
             - /awscli
-          image: amazon/aws-cli:latest
+          image: amazon/aws-cli:2.43.5
           name: load-awscli
           volumeMounts:
             - mountPath: /awscli
