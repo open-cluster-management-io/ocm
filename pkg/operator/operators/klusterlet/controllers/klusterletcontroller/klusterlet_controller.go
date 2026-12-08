@@ -566,8 +566,8 @@ func (n *klusterletController) sync(ctx context.Context, controllerContext facto
 	}
 
 	var errs []error
-	// Renew the agent tokens before the other steps. Renewal otherwise runs only in the runtime step, and a
-	// failure in an earlier step on every sync for the whole renewal window would let the tokens expire.
+	// The crd, managed and management steps stop the loop on error, so renew the agent tokens here, where a
+	// step that fails on every sync cannot let them expire.
 	if helpers.IsHosted(config.InstallMode) {
 		if err := runtimeReconciler.refreshExternalManagedKubeconfigs(ctx, klusterlet, config); err != nil {
 			errs = append(errs, err)

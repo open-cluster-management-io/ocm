@@ -14,6 +14,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
+	fakekube "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 	clienttesting "k8s.io/client-go/testing"
 
 	operatorapiv1 "open-cluster-management.io/api/operator/v1"
@@ -236,6 +238,11 @@ func TestHostedAgentTokenRenewalFailureDoesNotStopReconcile(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "injected token request failure") {
 				t.Fatalf("Expected sync to return the renewal error, got %v", err)
 			}
+			for _, name := range c.secrets {
+				if !strings.Contains(err.Error(), name) {
+					t.Errorf("Expected the sync error to name secret %s, got %v", name, err)
+				}
+			}
 
 			crdActions := 0
 			for _, action := range rt.controller.managedApiExtensionClient.Actions() {
@@ -285,5 +292,41 @@ func TestHostedAgentTokenRenewalFailureDoesNotStopReconcile(t *testing.T) {
 				t.Errorf("Expected Applied=False naming one of %v, got %+v", c.secrets, cond)
 			}
 		})
+	}
+}
+
+// The runtime step must still create the secrets if a future change runs it without the refresh.
+func TestCreateMissingExternalManagedKubeconfigsWithoutRefresh(t *testing.T) {
+	klusterlet := newKlusterletHosted("klusterlet", "testns", "cluster1")
+	klusterlet.Spec.DeployOption.Mode = operatorapiv1.InstallModeSingletonHosted
+	config := klusterletConfig{
+		InstallMode:                          operatorapiv1.InstallModeSingletonHosted,
+		KlusterletNamespace:                  helpers.KlusterletNamespace(klusterlet),
+		AgentNamespace:                       helpers.AgentNamespace(klusterlet),
+		WorkServiceAccount:                   serviceAccountName("work-sa", klusterlet),
+		ExternalManagedKubeConfigAgentSecret: helpers.ExternalManagedKubeConfigAgent,
+	}
+	tokenSecret := newServiceAccountSecret(config.WorkServiceAccount+"-token", config.KlusterletNamespace)
+	kubeClient := fakekube.NewSimpleClientset()
+	r := &runtimeReconcile{
+		managedClusterClients: &managedClusterClients{
+			kubeClient: fakekube.NewSimpleClientset(
+				newServiceAccount(config.WorkServiceAccount, config.KlusterletNamespace, tokenSecret.Name), tokenSecret),
+			kubeconfig: &rest.Config{Host: "testhost", TLSClientConfig: rest.TLSClientConfig{CAData: []byte("test")}},
+		},
+		kubeClient: kubeClient,
+		recorder:   testingcommon.NewFakeSyncContext(t, "klusterlet").Recorder(),
+	}
+
+	if err := r.createMissingExternalManagedKubeconfigs(t.Context(), klusterlet, config); err != nil {
+		t.Fatalf("Expected no error, got %v", err)
+	}
+	secret, err := kubeClient.CoreV1().Secrets(config.AgentNamespace).Get(
+		t.Context(), helpers.ExternalManagedKubeConfigAgent, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Expected the agent secret to be created without a refresh, got %v", err)
+	}
+	if string(secret.Data["token"]) != "test-token" {
+		t.Errorf("Expected the agent secret to hold the SA token, got %q", secret.Data["token"])
 	}
 }

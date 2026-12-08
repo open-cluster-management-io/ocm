@@ -33,9 +33,9 @@ type runtimeReconcile struct {
 	cache                 resourceapply.ResourceCache
 	enableSyncLabels      bool
 
-	// missingExternalManagedKubeconfigs is set by refreshExternalManagedKubeconfigs, which sync runs before the
-	// reconcilers in hosted mode.
-	missingExternalManagedKubeconfigs []externalManagedKubeconfig
+	// Set by refreshExternalManagedKubeconfigs, which sync runs before the reconcilers in hosted mode.
+	externalManagedKubeconfigsRefreshed bool
+	missingExternalManagedKubeconfigs   []externalManagedKubeconfig
 }
 
 const externalManagedKubeconfigPath = "/spoke/config/kubeconfig"
@@ -222,6 +222,7 @@ func externalManagedKubeconfigs(config klusterletConfig) []externalManagedKubeco
 // because the service accounts they need are only applied by managedReconcile.
 func (r *runtimeReconcile) refreshExternalManagedKubeconfigs(ctx context.Context, klusterlet *operatorapiv1.Klusterlet,
 	config klusterletConfig) error {
+	r.externalManagedKubeconfigsRefreshed = true
 	r.missingExternalManagedKubeconfigs = nil
 	var errs []error
 	for _, kc := range externalManagedKubeconfigs(config) {
@@ -231,13 +232,12 @@ func (r *runtimeReconcile) refreshExternalManagedKubeconfigs(ctx context.Context
 			r.missingExternalManagedKubeconfigs = append(r.missingExternalManagedKubeconfigs, kc)
 			continue
 		case err == nil:
-			err = helpers.RenewKubeConfigSecret(ctx, secret, externalManagedKubeconfigPath, r.managedClusterClients.kubeconfig,
+			err = helpers.SyncExistingKubeConfigSecret(ctx, secret, externalManagedKubeconfigPath, r.managedClusterClients.kubeconfig,
 				r.kubeClient.CoreV1(), r.tokenGetter(ctx, config, kc), r.recorder,
 				helpers.GetKlusterletAgentLabels(klusterlet, r.enableSyncLabels))
 		}
 		if err != nil {
-			setManagedKubeconfigFailedCondition(klusterlet, kc.secretName, err)
-			errs = append(errs, err)
+			errs = append(errs, externalManagedKubeconfigFailed(klusterlet, kc.secretName, err))
 		}
 	}
 	return utilerrors.NewAggregate(errs)
@@ -248,13 +248,18 @@ func (r *runtimeReconcile) refreshExternalManagedKubeconfigs(ctx context.Context
 // per secret.
 func (r *runtimeReconcile) createMissingExternalManagedKubeconfigs(ctx context.Context, klusterlet *operatorapiv1.Klusterlet,
 	config klusterletConfig) error {
-	for _, kc := range r.missingExternalManagedKubeconfigs {
+	pending := r.missingExternalManagedKubeconfigs
+	if !r.externalManagedKubeconfigsRefreshed {
+		// Nothing was renewed or found missing in this sync, so sync every secret rather than none: a missing
+		// secret would otherwise never be created, and the agents would wait for it without any error.
+		pending = externalManagedKubeconfigs(config)
+	}
+	for _, kc := range pending {
 		err := helpers.SyncKubeConfigSecret(ctx, kc.secretName, config.AgentNamespace, externalManagedKubeconfigPath,
 			r.managedClusterClients.kubeconfig, r.kubeClient.CoreV1(), r.tokenGetter(ctx, config, kc), r.recorder,
 			helpers.GetKlusterletAgentLabels(klusterlet, r.enableSyncLabels))
 		if err != nil {
-			setManagedKubeconfigFailedCondition(klusterlet, kc.secretName, err)
-			return err
+			return externalManagedKubeconfigFailed(klusterlet, kc.secretName, err)
 		}
 	}
 	return nil
@@ -264,11 +269,14 @@ func (r *runtimeReconcile) tokenGetter(ctx context.Context, config klusterletCon
 	return helpers.SATokenGetter(ctx, kc.serviceAccount, config.KlusterletNamespace, r.managedClusterClients.kubeClient)
 }
 
-func setManagedKubeconfigFailedCondition(klusterlet *operatorapiv1.Klusterlet, secretName string, err error) {
+// externalManagedKubeconfigFailed records err in the Applied condition and returns it wrapped with the secret
+// name, so that an aggregate of several failures still says which secret each one belongs to.
+func externalManagedKubeconfigFailed(klusterlet *operatorapiv1.Klusterlet, secretName string, err error) error {
 	meta.SetStatusCondition(&klusterlet.Status.Conditions, metav1.Condition{
 		Type: operatorapiv1.ConditionKlusterletApplied, Status: metav1.ConditionFalse, Reason: operatorapiv1.ReasonKlusterletApplyFailed,
 		Message: fmt.Sprintf("Failed to sync managed kubeconfig secret %s: %v", secretName, err),
 	})
+	return fmt.Errorf("failed to sync managed kubeconfig secret %s: %w", secretName, err)
 }
 
 func (r *runtimeReconcile) getClusterNameFromHubKubeConfigSecret(ctx context.Context, namespace string, klusterlet *operatorapiv1.Klusterlet) (string, error) {
