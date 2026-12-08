@@ -14,6 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/clientcmd"
 
@@ -45,15 +46,7 @@ func (r *runtimeReconcile) reconcile(ctx context.Context, klusterlet *operatorap
 func (r *runtimeReconcile) installAgent(ctx context.Context, klusterlet *operatorapiv1.Klusterlet,
 	runtimeConfig klusterletConfig) (*operatorapiv1.Klusterlet, reconcileState, error) {
 	if helpers.IsHosted(runtimeConfig.InstallMode) {
-		// Create managed config secret for registration and work.
-		if err := r.createManagedClusterKubeconfig(ctx, klusterlet, runtimeConfig.KlusterletNamespace, runtimeConfig.AgentNamespace,
-			runtimeConfig.RegistrationServiceAccount, runtimeConfig.ExternalManagedKubeConfigRegistrationSecret,
-			r.recorder); err != nil {
-			return klusterlet, reconcileStop, err
-		}
-		if err := r.createManagedClusterKubeconfig(ctx, klusterlet, runtimeConfig.KlusterletNamespace, runtimeConfig.AgentNamespace,
-			runtimeConfig.WorkServiceAccount, runtimeConfig.ExternalManagedKubeConfigWorkSecret,
-			r.recorder); err != nil {
+		if err := r.createMissingExternalManagedKubeconfigs(ctx, klusterlet, runtimeConfig); err != nil {
 			return klusterlet, reconcileStop, err
 		}
 	}
@@ -151,11 +144,7 @@ func (r *runtimeReconcile) installAgent(ctx context.Context, klusterlet *operato
 func (r *runtimeReconcile) installSingletonAgent(ctx context.Context, klusterlet *operatorapiv1.Klusterlet,
 	config klusterletConfig) (*operatorapiv1.Klusterlet, reconcileState, error) {
 	if helpers.IsHosted(config.InstallMode) {
-		// Create managed config secret for agent. In singletonHosted mode, service account for registration/work is actually
-		// the same one, and we just pick one of them to build the external kubeconfig.
-		if err := r.createManagedClusterKubeconfig(ctx, klusterlet, config.KlusterletNamespace, config.AgentNamespace,
-			config.WorkServiceAccount, config.ExternalManagedKubeConfigAgentSecret,
-			r.recorder); err != nil {
+		if err := r.createMissingExternalManagedKubeconfigs(ctx, klusterlet, config); err != nil {
 			return klusterlet, reconcileStop, err
 		}
 	}
@@ -201,6 +190,80 @@ func (r *runtimeReconcile) installSingletonAgent(ctx context.Context, klusterlet
 	return klusterlet, reconcileContinue, nil
 }
 
+// externalManagedKubeconfig is a kubeconfig secret in the agent namespace that the operator writes in hosted mode.
+// It holds a token of the service account on the managed cluster.
+type externalManagedKubeconfig struct {
+	secretName     string
+	serviceAccount string
+}
+
+func externalManagedKubeconfigs(config klusterletConfig) []externalManagedKubeconfig {
+	if helpers.IsSingleton(config.InstallMode) {
+		// The registration and work service accounts are the same one in SingletonHosted mode.
+		return []externalManagedKubeconfig{
+			{secretName: config.ExternalManagedKubeConfigAgentSecret, serviceAccount: config.WorkServiceAccount},
+		}
+	}
+	return []externalManagedKubeconfig{
+		{secretName: config.ExternalManagedKubeConfigRegistrationSecret, serviceAccount: config.RegistrationServiceAccount},
+		{secretName: config.ExternalManagedKubeConfigWorkSecret, serviceAccount: config.WorkServiceAccount},
+	}
+}
+
+// refreshExternalManagedKubeconfigs renews the external managed kubeconfig secrets that already exist.
+// sync calls it in hosted mode before the other reconcile steps, so that a step that keeps failing cannot
+// stop renewal and let the agent tokens expire. Missing secrets are left to the runtime step, because the
+// service accounts they need are only applied by managedReconcile.
+func (r *runtimeReconcile) refreshExternalManagedKubeconfigs(ctx context.Context, klusterlet *operatorapiv1.Klusterlet,
+	config klusterletConfig) error {
+	var errs []error
+	for _, kc := range externalManagedKubeconfigs(config) {
+		exists, err := r.externalManagedKubeconfigExists(ctx, klusterlet, config.AgentNamespace, kc.secretName)
+		if err == nil && exists {
+			err = r.createManagedClusterKubeconfig(ctx, klusterlet, config.KlusterletNamespace, config.AgentNamespace,
+				kc.serviceAccount, kc.secretName, r.recorder)
+		}
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return utilerrors.NewAggregate(errs)
+}
+
+// createMissingExternalManagedKubeconfigs creates the external managed kubeconfig secrets that do not exist yet.
+// Existing secrets were already renewed by refreshExternalManagedKubeconfigs in this sync; renewing them again
+// would mint a second token per secret.
+func (r *runtimeReconcile) createMissingExternalManagedKubeconfigs(ctx context.Context, klusterlet *operatorapiv1.Klusterlet,
+	config klusterletConfig) error {
+	for _, kc := range externalManagedKubeconfigs(config) {
+		exists, err := r.externalManagedKubeconfigExists(ctx, klusterlet, config.AgentNamespace, kc.secretName)
+		if err != nil {
+			return err
+		}
+		if exists {
+			continue
+		}
+		if err := r.createManagedClusterKubeconfig(ctx, klusterlet, config.KlusterletNamespace, config.AgentNamespace,
+			kc.serviceAccount, kc.secretName, r.recorder); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *runtimeReconcile) externalManagedKubeconfigExists(ctx context.Context, klusterlet *operatorapiv1.Klusterlet,
+	namespace, secretName string) (bool, error) {
+	_, err := r.kubeClient.CoreV1().Secrets(namespace).Get(ctx, secretName, metav1.GetOptions{})
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.IsNotFound(err):
+		return false, nil
+	}
+	setManagedKubeconfigFailedCondition(klusterlet, secretName, err)
+	return false, err
+}
+
 func (r *runtimeReconcile) createManagedClusterKubeconfig(
 	ctx context.Context,
 	klusterlet *operatorapiv1.Klusterlet,
@@ -212,12 +275,16 @@ func (r *runtimeReconcile) createManagedClusterKubeconfig(
 	err := helpers.SyncKubeConfigSecret(ctx, secretName, agentNamespace, "/spoke/config/kubeconfig",
 		r.managedClusterClients.kubeconfig, r.kubeClient.CoreV1(), tokenGetter, recorder, labels)
 	if err != nil {
-		meta.SetStatusCondition(&klusterlet.Status.Conditions, metav1.Condition{
-			Type: operatorapiv1.ConditionKlusterletApplied, Status: metav1.ConditionFalse, Reason: operatorapiv1.ReasonKlusterletApplyFailed,
-			Message: fmt.Sprintf("Failed to create managed kubeconfig secret %s with error %v", secretName, err),
-		})
+		setManagedKubeconfigFailedCondition(klusterlet, secretName, err)
 	}
 	return err
+}
+
+func setManagedKubeconfigFailedCondition(klusterlet *operatorapiv1.Klusterlet, secretName string, err error) {
+	meta.SetStatusCondition(&klusterlet.Status.Conditions, metav1.Condition{
+		Type: operatorapiv1.ConditionKlusterletApplied, Status: metav1.ConditionFalse, Reason: operatorapiv1.ReasonKlusterletApplyFailed,
+		Message: fmt.Sprintf("Failed to create managed kubeconfig secret %s with error %v", secretName, err),
+	})
 }
 
 func (r *runtimeReconcile) getClusterNameFromHubKubeConfigSecret(ctx context.Context, namespace string, klusterlet *operatorapiv1.Klusterlet) (string, error) {
