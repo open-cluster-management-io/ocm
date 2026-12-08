@@ -455,6 +455,28 @@ func isDotAwsMounted(mounts []corev1.VolumeMount) bool {
 	return false
 }
 
+// assertAwsCliImage checks that the load-awscli init containers use a pinned version of the image
+func assertAwsCliImage(t *testing.T, actions []clienttesting.Action, expected int) {
+	count := 0
+	for _, action := range actions {
+		createAction, ok := action.(clienttesting.CreateAction)
+		if !ok {
+			continue
+		}
+		deployment, ok := createAction.GetObject().(*appsv1.Deployment)
+		if !ok {
+			continue
+		}
+		for _, container := range deployment.Spec.Template.Spec.InitContainers {
+			if container.Name == "load-awscli" {
+				count++
+				assert.Equal(t, "amazon/aws-cli:2.43.5", container.Image, deployment.Name)
+			}
+		}
+	}
+	assert.Equal(t, expected, count)
+}
+
 func assertRegistrationDeployment(t *testing.T, actions []clienttesting.Action, verb, serverURL, clusterName string, replica int32, awsAuth bool) {
 	deployment := getDeployments(actions, verb, "registration-agent")
 	if deployment == nil {
@@ -1131,6 +1153,7 @@ func TestAWSIrsaAuthInSingletonMode(t *testing.T) {
 	}
 
 	assertKlusterletDeployment(t, operatorapiv1.AwsIrsaAuthType, controller.kubeClient.Actions(), createVerb, "", "cluster1", nil)
+	assertAwsCliImage(t, controller.kubeClient.Actions(), 1)
 }
 
 func TestAWSIrsaAuthInNonSingletonMode(t *testing.T) {
@@ -1162,6 +1185,7 @@ func TestAWSIrsaAuthInNonSingletonMode(t *testing.T) {
 	}
 
 	assertRegistrationDeployment(t, controller.kubeClient.Actions(), createVerb, "", "cluster1", 1, true)
+	assertAwsCliImage(t, controller.kubeClient.Actions(), 2)
 }
 
 func TestAWSIrsaCredentialSource(t *testing.T) {
