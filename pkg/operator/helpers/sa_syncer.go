@@ -93,11 +93,19 @@ func SyncKubeConfigSecret(ctx context.Context, secretName, secretNamespace, kube
 		return err
 	}
 
+	return RenewKubeConfigSecret(ctx, secret, kubeconfigPath, templateKubeconfig, secretClient, tokenGetter, recorder, labels)
+}
+
+// RenewKubeConfigSecret rewrites an existing kubeconfig secret when its token is due for renewal or the cluster
+// info in templateKubeconfig changed. It lets a caller that already fetched the secret skip a second get.
+func RenewKubeConfigSecret(ctx context.Context, secret *corev1.Secret, kubeconfigPath string,
+	templateKubeconfig *rest.Config, secretClient coreclientv1.SecretsGetter,
+	tokenGetter TokenGetterFunc, recorder events.Recorder, labels map[string]string) error {
 	if tokenValid(secret, tokenGetter) && clusterInfoNotChanged(ctx, secret, templateKubeconfig) {
 		return nil
 	}
 
-	return applyKubeconfigSecret(ctx, templateKubeconfig, secretName, secretNamespace, kubeconfigPath,
+	return applyKubeconfigSecret(ctx, templateKubeconfig, secret.Name, secret.Namespace, kubeconfigPath,
 		secretClient, tokenGetter, recorder, labels)
 }
 
