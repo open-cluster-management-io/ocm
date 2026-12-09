@@ -1,0 +1,20 @@
+syntax = "proto3";
+
+package io.open_cluster_management.server.grpc.v1;
+
+option go_package = "open-cluster-management.io/sdk-go/pkg/server/grpc/protobuf/v1";
+
+service CABundleService {
+  rpc GetCABundle(GetCABundleRequest) returns (GetCABundleResponse);
+}
+
+message GetCABundleRequest {
+  // SHA-256 hex digest of the CA bundle currently held by the client.
+  string if_none_match = 1;
+}
+
+message GetCABundleResponse {
+  bool unchanged = 1;
+  bytes ca_bundle = 2;
+  string hash = 3;
+}

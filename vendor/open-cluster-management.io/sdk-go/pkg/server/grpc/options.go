@@ -18,6 +18,7 @@ type GRPCServerOptions struct {
 	TLSCertFile             string        `json:"tls_cert_file" yaml:"tls_cert_file"`
 	TLSKeyFile              string        `json:"tls_key_file" yaml:"tls_key_file"`
 	ClientCAFile            string        `json:"client_ca_file" yaml:"client_ca_file"`
+	ServerCABundleFile      string        `json:"server_ca_bundle_file" yaml:"server_ca_bundle_file"`
 	TLSMinVersion           string        `json:"tls_min_version" yaml:"tls_min_version"`
 	TLSMaxVersion           string        `json:"tls_max_version" yaml:"tls_max_version"`
 	CipherSuites            string        `json:"cipher_suites" yaml:"cipher_suites"`
@@ -104,6 +105,8 @@ func (o *GRPCServerOptions) AddFlags(flags *pflag.FlagSet) {
 	flags.StringVar(&o.TLSCertFile, "grpc-tls-cert-file", o.TLSCertFile, "The path to the tls.crt file")
 	flags.StringVar(&o.TLSKeyFile, "grpc-tls-key-file", o.TLSKeyFile, "The path to the tls.key file")
 	flags.StringVar(&o.ClientCAFile, "grpc-client-ca-file", o.ClientCAFile, "The path to the client ca file, must specify if using mtls authentication type")
+	flags.StringVar(&o.ServerCABundleFile, "grpc-server-ca-bundle-file", o.ServerCABundleFile,
+		"The path to the server CA bundle file served by CABundleService; defaults to the client CA file when empty")
 	flags.DurationVar(&o.CertWatchInterval, "grpc-cert-watch-interval", o.CertWatchInterval, "Certificate watch interval for polling certificate file changes")
 }
 

@@ -169,10 +169,12 @@ func TestSync(t *testing.T) {
 }
 
 type fakeStatusUpdater struct {
-	cond *metav1.Condition
+	cond  *metav1.Condition
+	calls int
 }
 
 func (f *fakeStatusUpdater) update(_ context.Context, cond metav1.Condition) error {
+	f.calls++
 	f.cond = cond.DeepCopy()
 	return nil
 }

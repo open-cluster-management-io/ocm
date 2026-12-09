@@ -1,17 +1,24 @@
 package certrotationcontroller
 
 import (
+	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"slices"
 	"time"
 
+	librarycrypto "github.com/openshift/library-go/pkg/crypto"
 	operatorhelpers "github.com/openshift/library-go/pkg/operator/v1helpers"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/sets"
 	corev1informers "k8s.io/client-go/informers/core/v1"
 	"k8s.io/client-go/kubernetes"
+	certutil "k8s.io/client-go/util/cert"
 	"k8s.io/klog/v2"
 
 	operatorinformer "open-cluster-management.io/api/client/operator/informers/externalversions/operator/v1"
@@ -35,6 +42,139 @@ const (
 var SigningCertValidity = time.Hour * 24 * 365
 var TargetCertValidity = time.Hour * 24 * 30
 var ResyncInterval = time.Minute * 10
+
+// SigningCertPrePublishDuration stages a newly generated CA in signer-secret[next-tls.crt/key]
+// and publishes it to ca-bundle-configmap before promoting it to the active signer.
+// Default 30d matches the default 30d gRPC client certificate lifetime (GRPCSigningDuration=720h).
+var SigningCertPrePublishDuration = time.Hour * 24 * 30
+
+// GRPCServerCAPropagationGracePeriod defers routine rotation of grpc-server-serving-cert
+// shortly after an unscheduled immediate CA activation (e.g. manual deletion of signer-secret).
+var GRPCServerCAPropagationGracePeriod = time.Hour * 24 * 3
+
+// effectiveSigningPrePublishDuration clamps the configured pre-publication window so the
+// post-promotion overlap remains strictly longer than one target certificate lifetime plus
+// two reconciliation intervals. Short test cycles automatically fall back to single-step rotation.
+func effectiveSigningPrePublishDuration() time.Duration {
+	if SigningCertPrePublishDuration <= 0 {
+		return 0
+	}
+	maxSafe := SigningCertValidity/5 - TargetCertValidity - ResyncInterval*2
+	if maxSafe <= 0 {
+		return 0
+	}
+	if SigningCertPrePublishDuration < maxSafe {
+		return SigningCertPrePublishDuration
+	}
+	return maxSafe
+}
+
+// signingPrePublishDurationForRotation bounds the pre-publication window for the current
+// signing rotation by the active CA's remaining life. A late first staging (for example
+// after controller downtime, a restore, or with a non-default lifetime) must not keep a
+// staged CA unpublished past the point where the active CA is still safe for target
+// certificates. When a staged CA already exists, its NotBefore is fixed, so the computed
+// window is stable across reconciles.
+func signingPrePublishDurationForRotation(
+	signingRotation certrotation.SigningRotation,
+	now time.Time,
+) time.Duration {
+	base := effectiveSigningPrePublishDuration()
+	if base <= 0 {
+		return base
+	}
+
+	activeCert, stagedCert, err := signingCertsForPrePublish(signingRotation, now)
+	if err != nil || activeCert == nil {
+		return base
+	}
+
+	safeMargin := TargetCertValidity + 2*ResyncInterval
+	if stagedCert == nil {
+		maxSafeNow := activeCert.NotAfter.Sub(now) - safeMargin
+		if maxSafeNow <= 0 {
+			// The active CA is already too close to expiry to stage safely. Replace it
+			// in a single step instead.
+			return 0
+		}
+		if maxSafeNow < base {
+			return maxSafeNow
+		}
+		return base
+	}
+
+	maxWindow := activeCert.NotAfter.Sub(stagedCert.NotBefore) - safeMargin
+	if maxWindow <= 0 {
+		// Promote the already-published staged CA immediately. A tiny positive duration
+		// keeps the SDK on the two-phase path instead of taking the zero-duration
+		// single-step replacement path.
+		return time.Nanosecond
+	}
+	if maxWindow < base {
+		return maxWindow
+	}
+	return base
+}
+
+func signingCertsForPrePublish(
+	signingRotation certrotation.SigningRotation,
+	now time.Time,
+) (*x509.Certificate, *x509.Certificate, error) {
+	if signingRotation.Lister == nil {
+		return nil, nil, fmt.Errorf("signer secret lister is not configured")
+	}
+	secret, err := signingRotation.Lister.Secrets(signingRotation.Namespace).Get(signingRotation.Name)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	activeCert, err := parseSigningCertificate(secret.Data[corev1.TLSCertKey])
+	if err != nil {
+		return nil, nil, err
+	}
+	stagedCert := validStagedSigningCert(secret, activeCert, now)
+	return activeCert, stagedCert, nil
+}
+
+func validStagedSigningCert(
+	secret *corev1.Secret,
+	activeCert *x509.Certificate,
+	now time.Time,
+) *x509.Certificate {
+	stagedCertPEM := secret.Data[certrotation.NextTLSCertKey]
+	stagedKeyPEM := secret.Data[certrotation.NextTLSKeyKey]
+	if len(stagedCertPEM) == 0 || len(stagedKeyPEM) == 0 {
+		return nil
+	}
+	stagedCA, err := librarycrypto.GetCAFromBytes(stagedCertPEM, stagedKeyPEM)
+	if err != nil || len(stagedCA.Config.Certs) == 0 {
+		return nil
+	}
+	stagedCert := stagedCA.Config.Certs[0]
+	maxWait := stagedCert.NotAfter.Sub(stagedCert.NotBefore) / 5
+	threshold := stagedCert.NotAfter.Add(-maxWait)
+	if now.Before(stagedCert.NotBefore) ||
+		!now.Before(stagedCert.NotAfter) ||
+		!now.Before(threshold) ||
+		(activeCert != nil && bytes.Equal(stagedCert.Raw, activeCert.Raw)) {
+		return nil
+	}
+	return stagedCert
+}
+
+func parseSigningCertificate(certPEM []byte) (*x509.Certificate, error) {
+	if len(certPEM) == 0 {
+		return nil, fmt.Errorf("certificate data is empty")
+	}
+	certs, err := certutil.ParseCertsPEM(certPEM)
+	if err != nil {
+		return nil, err
+	}
+	if len(certs) == 0 {
+		return nil, fmt.Errorf("certificate data contains no certificates")
+	}
+	return certs[0], nil
+}
 
 // certRotationController does:
 //
@@ -224,12 +364,13 @@ func (c certRotationController) syncOne(ctx context.Context, clustermanager *ope
 	// check if rotations exist, if not exist then create one
 	if _, ok := c.rotationMap[clustermanager.Name]; !ok {
 		signingRotation := certrotation.SigningRotation{
-			Namespace:        clustermanagerNamespace,
-			Name:             helpers.SignerSecret,
-			SignerNamePrefix: signerNamePrefix,
-			Validity:         SigningCertValidity,
-			Lister:           c.secretInformers[helpers.SignerSecret].Lister(),
-			Client:           c.kubeClient.CoreV1(),
+			Namespace:          clustermanagerNamespace,
+			Name:               helpers.SignerSecret,
+			SignerNamePrefix:   signerNamePrefix,
+			Validity:           SigningCertValidity,
+			PrePublishDuration: effectiveSigningPrePublishDuration(),
+			Lister:             c.secretInformers[helpers.SignerSecret].Lister(),
+			Client:             c.kubeClient.CoreV1(),
 		}
 		caBundleRotation := certrotation.CABundleRotation{
 			Namespace: clustermanagerNamespace,
@@ -322,24 +463,123 @@ func (c certRotationController) syncOne(ctx context.Context, clustermanager *ope
 		}
 	}
 
-	// reconcile cert/key pair for signer
-	signingCertKeyPair, err := cmRotations.signingRotation.EnsureSigningCertKeyPair()
+	// Bound the pre-publication window by the active CA's remaining life immediately
+	// before the SDK decides whether to stage, keep staging, or promote.
+	cmRotations.signingRotation.PrePublishDuration =
+		signingPrePublishDurationForRotation(cmRotations.signingRotation, time.Now())
+
+	// reconcile cert/key pair for signer (two-phase pre-publication when enabled)
+	activeCA, stagedCA, err := cmRotations.signingRotation.EnsureSigningCertKeyPairWithPrePublish()
 	if err != nil {
 		return err
 	}
 
-	// reconcile ca bundle
-	cabundleCerts, err := cmRotations.caBundleRotation.EnsureConfigMapCABundle(signingCertKeyPair)
+	// reconcile ca bundle in a single atomic ConfigMap write
+	bundleCerts := []*x509.Certificate{activeCA.Config.Certs[0]}
+	if stagedCA != nil {
+		// Place staged CA first so [CA_new, CA_old] ordering stays identical before and after promotion.
+		bundleCerts = []*x509.Certificate{stagedCA.Config.Certs[0], activeCA.Config.Certs[0]}
+	}
+	cabundleCerts, err := cmRotations.caBundleRotation.EnsureConfigMapCABundleCerts(bundleCerts...)
 	if err != nil {
 		return err
 	}
 
 	// reconcile target cert/key pairs
-	for _, targetRotation := range cmRotations.targetRotations {
-		if err := targetRotation.EnsureTargetCertKeyPair(signingCertKeyPair, cabundleCerts); err != nil {
+	for name, targetRotation := range cmRotations.targetRotations {
+		if name == helpers.GRPCServerSecret && shouldDeferGRPCServerTargetRotation(targetRotation, activeCA, cabundleCerts) {
+			logger.Info("Deferring gRPC server serving cert rotation to allow CA bundle propagation",
+				"namespace", targetRotation.Namespace, "secret", targetRotation.Name)
+			continue
+		}
+		if err := targetRotation.EnsureTargetCertKeyPair(activeCA, cabundleCerts); err != nil {
 			errs = append(errs, err)
 		}
 	}
 
 	return operatorhelpers.NewMultiLineAggregate(errs)
+}
+
+// shouldDeferGRPCServerTargetRotation returns true only while a freshly activated CA is
+// propagating and the existing gRPC serving leaf can safely continue to be used. Any
+// condition that could impair recovery or availability bypasses deferral immediately.
+func shouldDeferGRPCServerTargetRotation(
+	targetRotation certrotation.TargetRotation,
+	activeCA *librarycrypto.CA,
+	cabundleCerts []*x509.Certificate,
+) bool {
+	if GRPCServerCAPropagationGracePeriod <= 0 {
+		return false
+	}
+	if activeCA == nil || len(activeCA.Config.Certs) == 0 {
+		return false
+	}
+
+	secret, err := targetRotation.Lister.Secrets(targetRotation.Namespace).Get(targetRotation.Name)
+	if err != nil {
+		return false
+	}
+	certPEM := secret.Data[corev1.TLSCertKey]
+	keyPEM := secret.Data[corev1.TLSPrivateKeyKey]
+	if len(certPEM) == 0 || len(keyPEM) == 0 {
+		return false
+	}
+	pair, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil || len(pair.Certificate) == 0 {
+		return false
+	}
+	leaf, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		return false
+	}
+
+	now := time.Now()
+	minSafeRemaining := TargetCertValidity / 10
+	if !now.Before(leaf.NotAfter) || leaf.NotAfter.Sub(now) <= minSafeRemaining {
+		return false
+	}
+
+	activeCert := activeCA.Config.Certs[0]
+	if err := leaf.CheckSignatureFrom(activeCert); err == nil {
+		return false
+	}
+
+	issuerFound := false
+	for _, caCert := range cabundleCerts {
+		if caCert == nil || !now.Before(caCert.NotAfter) {
+			continue
+		}
+		if err := leaf.CheckSignatureFrom(caCert); err == nil {
+			issuerFound = true
+			break
+		}
+	}
+	if !issuerFound {
+		return false
+	}
+
+	expectedIPs, expectedHosts := librarycrypto.IPAddressesDNSNames(targetRotation.HostNames)
+	if !sets.New(expectedHosts...).Equal(sets.New(leaf.DNSNames...)) {
+		return false
+	}
+	currentIPs := sets.New[string]()
+	for _, ip := range leaf.IPAddresses {
+		currentIPs.Insert(ip.String())
+	}
+	expectedStrIPs := sets.New[string]()
+	for _, ip := range expectedIPs {
+		expectedStrIPs.Insert(ip.String())
+	}
+	if !currentIPs.Equal(expectedStrIPs) {
+		return false
+	}
+
+	effectiveGrace := GRPCServerCAPropagationGracePeriod
+	if minSafeRemaining < effectiveGrace {
+		effectiveGrace = minSafeRemaining
+	}
+	if time.Since(activeCert.NotBefore) >= effectiveGrace {
+		return false
+	}
+	return true
 }

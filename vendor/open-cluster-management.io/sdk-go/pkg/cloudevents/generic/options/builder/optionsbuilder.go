@@ -1,6 +1,7 @@
 package builder
 
 import (
+	"context"
 	"fmt"
 
 	"open-cluster-management.io/sdk-go/pkg/cloudevents/constants"
@@ -34,6 +35,12 @@ func NewConfigLoader(configType, configPath string) *ConfigLoader {
 
 // TODO using a specified config instead of any
 func (l *ConfigLoader) LoadConfig() (string, any, error) {
+	return l.LoadConfigWithContext(context.Background())
+}
+
+// LoadConfigWithContext loads a configuration object and binds any background
+// certificate rotation to the supplied context.
+func (l *ConfigLoader) LoadConfigWithContext(ctx context.Context) (string, any, error) {
 	switch l.configType {
 	case constants.ConfigTypeMQTT:
 		mqttOptions, err := mqtt.BuildMQTTOptionsFromFlags(l.configPath)
@@ -43,7 +50,7 @@ func (l *ConfigLoader) LoadConfig() (string, any, error) {
 
 		return mqttOptions.Dialer.BrokerHost, mqttOptions, nil
 	case constants.ConfigTypeGRPC:
-		grpcOptions, err := grpc.BuildGRPCOptionsFromFlags(l.configPath)
+		grpcOptions, err := grpc.BuildGRPCOptionsFromFlagsWithContext(ctx, l.configPath)
 		if err != nil {
 			return "", nil, err
 		}

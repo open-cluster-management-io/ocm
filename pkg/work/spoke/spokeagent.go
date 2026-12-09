@@ -231,7 +231,7 @@ func (o *WorkAgentConfig) newWorkClientAndInformer(
 		watcherStore = store.NewAgentInformerWatcherStore()
 
 		serverHost, config, err := builder.NewConfigLoader(o.workOptions.WorkloadSourceDriver, o.workOptions.WorkloadSourceConfig).
-			LoadConfig()
+			LoadConfigWithContext(ctx)
 		if err != nil {
 			return "", nil, nil, err
 		}

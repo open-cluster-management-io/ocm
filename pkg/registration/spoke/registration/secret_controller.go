@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -94,7 +95,7 @@ func DumpSecret(
 		switch {
 		case os.IsNotExist(err):
 			// create file
-			if err := os.WriteFile(filename, data, 0600); err != nil {
+			if err := writeFileAtomic(filename, data, 0600); err != nil {
 				return fmt.Errorf("unable to write file %q: %w", filename, err)
 			}
 			logger.V(4).Info("Files is created from secret", "filename", filename)
@@ -105,11 +106,54 @@ func DumpSecret(
 			continue
 		default:
 			// update file
-			if err := os.WriteFile(path.Clean(filename), data, 0600); err != nil {
+			if err := writeFileAtomic(filename, data, 0600); err != nil {
 				return fmt.Errorf("unable to write file %q: %w", filename, err)
 			}
 			logger.V(4).Info("Files is updated from secret", "filename", filename)
 		}
 	}
+	return nil
+}
+
+// writeFileAtomic writes data to a temporary file in the destination directory
+// and atomically renames it into place. This prevents concurrent readers from
+// observing an empty or partially written file.
+func writeFileAtomic(filename string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(filename)
+	tmpFile, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if err := tmpFile.Chmod(perm); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+
+	written, err := tmpFile.Write(data)
+	if err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if written != len(data) {
+		_ = tmpFile.Close()
+		return io.ErrShortWrite
+	}
+
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, filename); err != nil {
+		return err
+	}
+
+	cleanup = false
 	return nil
 }
