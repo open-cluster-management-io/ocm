@@ -35,7 +35,7 @@ type runtimeReconcile struct {
 
 	// Set by refreshExternalManagedKubeconfigs, which sync runs before the reconcilers in hosted mode.
 	externalManagedKubeconfigsRefreshed bool
-	missingExternalManagedKubeconfigs   []externalManagedKubeconfig
+	pendingExternalManagedKubeconfigs   []externalManagedKubeconfig
 }
 
 const externalManagedKubeconfigPath = "/spoke/config/kubeconfig"
@@ -52,7 +52,7 @@ func (r *runtimeReconcile) reconcile(ctx context.Context, klusterlet *operatorap
 func (r *runtimeReconcile) installAgent(ctx context.Context, klusterlet *operatorapiv1.Klusterlet,
 	runtimeConfig klusterletConfig) (*operatorapiv1.Klusterlet, reconcileState, error) {
 	if helpers.IsHosted(runtimeConfig.InstallMode) {
-		if err := r.createMissingExternalManagedKubeconfigs(ctx, klusterlet, runtimeConfig); err != nil {
+		if err := r.syncPendingExternalManagedKubeconfigs(ctx, klusterlet, runtimeConfig); err != nil {
 			return klusterlet, reconcileStop, err
 		}
 	}
@@ -150,7 +150,7 @@ func (r *runtimeReconcile) installAgent(ctx context.Context, klusterlet *operato
 func (r *runtimeReconcile) installSingletonAgent(ctx context.Context, klusterlet *operatorapiv1.Klusterlet,
 	config klusterletConfig) (*operatorapiv1.Klusterlet, reconcileState, error) {
 	if helpers.IsHosted(config.InstallMode) {
-		if err := r.createMissingExternalManagedKubeconfigs(ctx, klusterlet, config); err != nil {
+		if err := r.syncPendingExternalManagedKubeconfigs(ctx, klusterlet, config); err != nil {
 			return klusterlet, reconcileStop, err
 		}
 	}
@@ -218,23 +218,30 @@ func externalManagedKubeconfigs(config klusterletConfig) []externalManagedKubeco
 
 // refreshExternalManagedKubeconfigs renews the external managed kubeconfig secrets that already exist.
 // sync calls it in hosted mode before the other reconcile steps, so that a step that keeps failing cannot
-// stop renewal and let the agent tokens expire. Missing secrets are recorded for the runtime step to create,
-// because the service accounts they need are only applied by managedReconcile.
+// stop renewal and let the agent tokens expire. Secrets that are missing, or whose service account is missing on
+// the managed cluster, are left pending for the runtime step, because managedReconcile applies the service
+// accounts.
 func (r *runtimeReconcile) refreshExternalManagedKubeconfigs(ctx context.Context, klusterlet *operatorapiv1.Klusterlet,
 	config klusterletConfig) error {
 	r.externalManagedKubeconfigsRefreshed = true
-	r.missingExternalManagedKubeconfigs = nil
+	r.pendingExternalManagedKubeconfigs = nil
 	var errs []error
 	for _, kc := range externalManagedKubeconfigs(config) {
 		secret, err := r.kubeClient.CoreV1().Secrets(config.AgentNamespace).Get(ctx, kc.secretName, metav1.GetOptions{})
 		switch {
 		case errors.IsNotFound(err):
-			r.missingExternalManagedKubeconfigs = append(r.missingExternalManagedKubeconfigs, kc)
+			r.pendingExternalManagedKubeconfigs = append(r.pendingExternalManagedKubeconfigs, kc)
 			continue
 		case err == nil:
 			err = helpers.SyncExistingKubeConfigSecret(ctx, secret, externalManagedKubeconfigPath, r.managedClusterClients.kubeconfig,
 				r.kubeClient.CoreV1(), r.tokenGetter(ctx, config, kc), r.recorder,
 				helpers.GetKlusterletAgentLabels(klusterlet, r.enableSyncLabels))
+			if errors.IsNotFound(err) {
+				// The service account is gone, for example because the klusterlet namespace was deleted on the
+				// managed cluster. managedReconcile recreates it, and the runtime step then renews the token.
+				r.pendingExternalManagedKubeconfigs = append(r.pendingExternalManagedKubeconfigs, kc)
+				continue
+			}
 		}
 		if err != nil {
 			errs = append(errs, externalManagedKubeconfigFailed(klusterlet, kc.secretName, err))
@@ -243,12 +250,12 @@ func (r *runtimeReconcile) refreshExternalManagedKubeconfigs(ctx context.Context
 	return utilerrors.NewAggregate(errs)
 }
 
-// createMissingExternalManagedKubeconfigs creates the secrets that refreshExternalManagedKubeconfigs found
-// missing in this sync. The others were already renewed there; syncing them again would mint a second token
+// syncPendingExternalManagedKubeconfigs creates or renews the secrets that refreshExternalManagedKubeconfigs left
+// pending in this sync. The others were already renewed there; syncing them again would mint a second token
 // per secret.
-func (r *runtimeReconcile) createMissingExternalManagedKubeconfigs(ctx context.Context, klusterlet *operatorapiv1.Klusterlet,
+func (r *runtimeReconcile) syncPendingExternalManagedKubeconfigs(ctx context.Context, klusterlet *operatorapiv1.Klusterlet,
 	config klusterletConfig) error {
-	pending := r.missingExternalManagedKubeconfigs
+	pending := r.pendingExternalManagedKubeconfigs
 	if !r.externalManagedKubeconfigsRefreshed {
 		// Nothing was renewed or found missing in this sync, so sync every secret rather than none: a missing
 		// secret would otherwise never be created, and the agents would wait for it without any error.

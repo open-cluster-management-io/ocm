@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	fakekube "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
@@ -59,6 +60,8 @@ type tokenRenewalTest struct {
 	tokens     *fakeTokenRequests
 	sync       func() error
 	agentNS    string
+	// The namespace of the agent SAs on the managed cluster.
+	klusterletNS string
 }
 
 // newTokenRenewalTest builds a hosted klusterlet whose agent secrets were created by a healthy first sync.
@@ -116,11 +119,12 @@ func newTokenRenewalTest(t *testing.T, c tokenRenewalCase) *tokenRenewalTest {
 
 	syncContext := testingcommon.NewFakeSyncContext(t, "klusterlet")
 	rt := &tokenRenewalTest{
-		t:          t,
-		c:          c,
-		controller: controller,
-		tokens:     tokens,
-		agentNS:    agentNamespace,
+		t:            t,
+		c:            c,
+		controller:   controller,
+		tokens:       tokens,
+		agentNS:      agentNamespace,
+		klusterletNS: klusterletNamespace,
 		sync: func() error {
 			return controller.controller.sync(t.Context(), syncContext, "klusterlet")
 		},
@@ -295,8 +299,52 @@ func TestHostedAgentTokenRenewalFailureDoesNotStopReconcile(t *testing.T) {
 	}
 }
 
+// Deleting the klusterlet namespace on the managed cluster deletes the agent SAs (#503). managedReconcile recreates
+// them with new UIDs, and the tokens must be re-minted in the same sync without an error, as before the early refresh.
+func TestHostedAgentTokenRenewedWhenServiceAccountRecreated(t *testing.T) {
+	for _, c := range tokenRenewalCases {
+		t.Run(string(c.mode), func(t *testing.T) {
+			rt := newTokenRenewalTest(t, c)
+
+			saResource := corev1.SchemeGroupVersion.WithResource("serviceaccounts")
+			tracker := rt.controller.managedKubeClient.Tracker()
+			rt.controller.managedKubeClient.PrependReactor("create", "serviceaccounts",
+				func(action clienttesting.Action) (bool, runtime.Object, error) {
+					if action.GetSubresource() != "" {
+						return false, nil, nil
+					}
+					sa := action.(clienttesting.CreateAction).GetObject().(*corev1.ServiceAccount).DeepCopy()
+					sa.UID = types.UID("recreated-" + sa.Name)
+					return true, sa, tracker.Create(saResource, sa, action.GetNamespace())
+				})
+			oldTokens := map[string]string{}
+			for _, name := range c.secrets {
+				oldTokens[name] = string(rt.secret(name).Data["token"])
+			}
+			for _, sa := range c.serviceAccounts {
+				if err := tracker.Delete(saResource, rt.klusterletNS, sa); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if err := rt.sync(); err != nil {
+				t.Fatalf("Expected the sync that recreates the SAs to succeed, got %v", err)
+			}
+			for i, name := range c.secrets {
+				secret := rt.secret(name)
+				if string(secret.Data["token"]) == oldTokens[name] {
+					t.Errorf("Expected the token in %s to be re-minted for the recreated SA", name)
+				}
+				if uid, want := string(secret.Data["serviceaccount_uid"]), "recreated-"+c.serviceAccounts[i]; uid != want {
+					t.Errorf("Expected %s to belong to SA UID %s, got %q", name, want, uid)
+				}
+			}
+		})
+	}
+}
+
 // The runtime step must still create the secrets if a future change runs it without the refresh.
-func TestCreateMissingExternalManagedKubeconfigsWithoutRefresh(t *testing.T) {
+func TestSyncPendingExternalManagedKubeconfigsWithoutRefresh(t *testing.T) {
 	klusterlet := newKlusterletHosted("klusterlet", "testns", "cluster1")
 	klusterlet.Spec.DeployOption.Mode = operatorapiv1.InstallModeSingletonHosted
 	config := klusterletConfig{
@@ -318,7 +366,7 @@ func TestCreateMissingExternalManagedKubeconfigsWithoutRefresh(t *testing.T) {
 		recorder:   testingcommon.NewFakeSyncContext(t, "klusterlet").Recorder(),
 	}
 
-	if err := r.createMissingExternalManagedKubeconfigs(t.Context(), klusterlet, config); err != nil {
+	if err := r.syncPendingExternalManagedKubeconfigs(t.Context(), klusterlet, config); err != nil {
 		t.Fatalf("Expected no error, got %v", err)
 	}
 	secret, err := kubeClient.CoreV1().Secrets(config.AgentNamespace).Get(
