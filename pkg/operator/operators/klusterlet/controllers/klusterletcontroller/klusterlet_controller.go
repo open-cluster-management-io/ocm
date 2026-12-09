@@ -557,6 +557,23 @@ func (n *klusterletController) sync(ctx context.Context, controllerContext facto
 		config.AgentKubeAPIBurst = config.WorkKubeAPIBurst
 	}
 
+	runtimeReconciler := &runtimeReconcile{
+		managedClusterClients: managedClusterClients,
+		kubeClient:            n.kubeClient,
+		recorder:              controllerContext.Recorder(),
+		cache:                 n.cache,
+		enableSyncLabels:      n.enableSyncLabels,
+	}
+
+	var errs []error
+	// The crd, managed and management steps stop the loop on error, so renew the agent tokens here, where a
+	// step that fails on every sync cannot let them expire.
+	if helpers.IsHosted(config.InstallMode) {
+		if err := runtimeReconciler.refreshExternalManagedKubeconfigs(ctx, klusterlet, config); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
 	reconcilers := []klusterletReconcile{
 		&crdReconcile{
 			managedClusterClients: managedClusterClients,
@@ -576,18 +593,12 @@ func (n *klusterletController) sync(ctx context.Context, controllerContext facto
 			recorder:          controllerContext.Recorder(),
 			cache:             n.cache,
 			enableSyncLabels:  n.enableSyncLabels},
-		&runtimeReconcile{
-			managedClusterClients: managedClusterClients,
-			kubeClient:            n.kubeClient,
-			recorder:              controllerContext.Recorder(),
-			cache:                 n.cache,
-			enableSyncLabels:      n.enableSyncLabels},
+		runtimeReconciler,
 		&namespaceReconcile{
 			managedClusterClients: managedClusterClients,
 		},
 	}
 
-	var errs []error
 	for _, reconciler := range reconcilers {
 		var state reconcileState
 		klusterlet, state, err = reconciler.reconcile(ctx, klusterlet, config)
