@@ -19,7 +19,7 @@ require (
 	github.com/onsi/ginkgo/v2 v2.34.0
 	github.com/onsi/gomega v1.44.0
 	github.com/openshift/api v0.0.0-20261023091600-9809689a2448
-	github.com/openshift/build-machinery-go v0.0.0-20250602125535-1b6d00b8c37c
+	github.com/openshift/build-machinery-go v0.0.0-20260902143904-520f675c892b
 	github.com/openshift/library-go v0.0.0-20261030161254-298cf2d19148
 	github.com/pkg/errors v0.9.1
 	github.com/prometheus/client_golang v1.25.0
@@ -41,8 +41,8 @@ require (
 	k8s.io/kube-aggregator v0.37.3
 	k8s.io/utils v0.0.0-20260707023825-cf1189d6abe3
 	open-cluster-management.io/addon-framework v1.4.1-0.20261120203526-206153a346f4
-	open-cluster-management.io/api v1.4.1-0.20261119191600-32701950496c
-	open-cluster-management.io/sdk-go v1.5.1
+	open-cluster-management.io/api v1.4.1-0.20261208022146-346b7672936f
+	open-cluster-management.io/sdk-go v1.5.2-0.20261209163200-658bb6c7502a
 	sigs.k8s.io/about-api v0.0.0-20250131010323-518069c31c03
 	sigs.k8s.io/cluster-inventory-api v0.2.0
 	sigs.k8s.io/controller-runtime v0.25.3

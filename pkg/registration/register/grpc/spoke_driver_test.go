@@ -150,7 +150,7 @@ func TestLoadConfig(t *testing.T) {
 				},
 			}
 
-			config, configData, err := driver.loadConfig(register.SecretOption{}, c.bootstrapped)
+			config, configData, err := driver.loadConfig(t.Context(), register.SecretOption{}, c.bootstrapped)
 			if c.expectedErr {
 				if err == nil {
 					t.Errorf("expected error, but failed")
@@ -163,6 +163,9 @@ func TestLoadConfig(t *testing.T) {
 
 			if _, ok := config.(*grpc.GRPCOptions); !ok {
 				t.Errorf("expected config to be a *grpc.GRPCOptions, got: %T", config)
+			}
+			if driver.grpcOptions == nil || driver.grpcConfig == nil || driver.caBundleHash == "" {
+				t.Error("loadConfig should initialize protected gRPC sync state before returning")
 			}
 
 			if len(configData) == 0 {

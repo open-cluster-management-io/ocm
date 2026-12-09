@@ -28,13 +28,14 @@ var _ cert.Connection = &GRPCDialer{}
 // GRPCDialer is a gRPC dialer that connects to a gRPC server
 // with the given URL, TLS configuration and keepalive options.
 type GRPCDialer struct {
-	URL              string
-	KeepAliveOptions KeepAliveOptions
-	TLSConfig        *tls.Config
-	Token            string
-	ExtraDialOpts    []grpc.DialOption
-	mu               sync.Mutex       // Mutex to protect the connection.
-	conn             *grpc.ClientConn // Cached gRPC client connection.
+	URL                  string
+	KeepAliveOptions     KeepAliveOptions
+	TLSConfig            *tls.Config
+	TransportCredentials credentials.TransportCredentials
+	Token                string
+	ExtraDialOpts        []grpc.DialOption
+	mu                   sync.Mutex       // Mutex to protect the connection.
+	conn                 *grpc.ClientConn // Cached gRPC client connection.
 }
 
 // KeepAliveOptions holds the keepalive options for the gRPC client.
@@ -56,8 +57,28 @@ func (d *GRPCDialer) Dial() (*grpc.ClientConn, error) {
 	if d.conn != nil && (d.conn.GetState() == connectivity.Connecting || d.conn.GetState() == connectivity.Ready) {
 		return d.conn, nil
 	}
+
+	conn, err := d.dialNew()
+	if err != nil {
+		return nil, err
+	}
+
+	// Cache the connection for future use.
+	d.conn = conn
+	return d.conn, nil
+}
+
+// DialNew connects to the gRPC server and returns a new uncached gRPC client connection.
+// Unlike Dial, it neither returns nor replaces the dialer's cached connection, and Close
+// on the dialer does not affect the returned connection. Callers are responsible for
+// closing the returned ClientConn.
+func (d *GRPCDialer) DialNew() (*grpc.ClientConn, error) {
+	return d.dialNew()
+}
+
+func (d *GRPCDialer) dialNew() (*grpc.ClientConn, error) {
 	// Prepare gRPC dial options.
-	dialOpts := []grpc.DialOption{}
+	dialOpts := make([]grpc.DialOption, 0, len(d.ExtraDialOpts)+3)
 	if d.KeepAliveOptions.Enable {
 		dialOpts = append(dialOpts, grpc.WithKeepaliveParams(keepalive.ClientParameters{
 			Time:                d.KeepAliveOptions.Time,
@@ -65,9 +86,13 @@ func (d *GRPCDialer) Dial() (*grpc.ClientConn, error) {
 			PermitWithoutStream: d.KeepAliveOptions.PermitWithoutStream,
 		}))
 	}
-	if d.TLSConfig != nil {
+	if d.TransportCredentials != nil || d.TLSConfig != nil {
 		// Enable TLS
-		dialOpts = append(dialOpts, grpc.WithTransportCredentials(credentials.NewTLS(d.TLSConfig)))
+		transportCredentials := d.TransportCredentials
+		if transportCredentials == nil {
+			transportCredentials = credentials.NewTLS(d.TLSConfig)
+		}
+		dialOpts = append(dialOpts, grpc.WithTransportCredentials(transportCredentials))
 		if len(d.Token) != 0 {
 			perRPCCred := oauth.TokenSource{
 				TokenSource: oauth2.StaticTokenSource(&oauth2.Token{
@@ -77,30 +102,18 @@ func (d *GRPCDialer) Dial() (*grpc.ClientConn, error) {
 			// Add per-RPC credentials to the dial options.
 			dialOpts = append(dialOpts, grpc.WithPerRPCCredentials(perRPCCred))
 		}
-
-		// Establish a TLS connection to the gRPC server.
-		dialOpts = append(dialOpts, d.ExtraDialOpts...)
-		conn, err := grpc.NewClient(d.URL, dialOpts...)
-		if err != nil {
-			return nil, fmt.Errorf("failed to connect to grpc server %s, %v", d.URL, err)
-		}
-
-		// Cache the connection for future use.
-		d.conn = conn
-		return d.conn, nil
+	} else {
+		// Insecure connection option; should not be used in production.
+		dialOpts = append(dialOpts, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	}
 
-	// Insecure connection option; should not be used in production.
-	dialOpts = append(dialOpts, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	dialOpts = append(dialOpts, d.ExtraDialOpts...)
 	conn, err := grpc.NewClient(d.URL, dialOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to grpc server %s, %v", d.URL, err)
 	}
 
-	// Cache the connection for future use.
-	d.conn = conn
-	return d.conn, nil
+	return conn, nil
 }
 
 // Close closes the gRPC client connection.
@@ -178,6 +191,12 @@ func LoadConfig(configPath string) (*GRPCConfig, error) {
 
 // BuildGRPCOptionsFromFlags builds configs from a config filepath.
 func BuildGRPCOptionsFromFlags(configPath string) (*GRPCOptions, error) {
+	return BuildGRPCOptionsFromFlagsWithContext(context.Background(), configPath)
+}
+
+// BuildGRPCOptionsFromFlagsWithContext builds configs from a config filepath and binds
+// certificate rotation to the supplied context.
+func BuildGRPCOptionsFromFlagsWithContext(ctx context.Context, configPath string) (*GRPCOptions, error) {
 	config, err := LoadConfig(configPath)
 	if err != nil {
 		return nil, err
@@ -189,6 +208,10 @@ func BuildGRPCOptionsFromFlags(configPath string) (*GRPCOptions, error) {
 
 	if err := config.Validate(); err != nil {
 		return nil, err
+	}
+
+	if config.CAFile != "" && len(config.CAData) == 0 {
+		return nil, fmt.Errorf("authority certificate file %s is empty", config.CAFile)
 	}
 
 	token := config.Token
@@ -233,20 +256,35 @@ func BuildGRPCOptionsFromFlags(configPath string) (*GRPCOptions, error) {
 	// the certificates will be reloaded periodically.
 	// Note: setting token requires authority certificates
 	if token != "" || config.HasCerts() {
-		options.Dialer.TLSConfig, err = cert.AutoLoadTLSConfig(
+		provider, err := cert.NewDynamicTLSConfig(
+			ctx,
 			config.CertConfig,
 			func() (*cert.CertConfig, error) {
-				config, err := LoadConfig(configPath)
+				reloadedConfig, err := LoadConfig(configPath)
 				if err != nil {
 					return nil, err
 				}
-				return &config.CertConfig, nil
+				if reloadedConfig.URL == "" {
+					return nil, fmt.Errorf("url is required")
+				}
+				if err := reloadedConfig.Validate(); err != nil {
+					return nil, err
+				}
+				if reloadedConfig.CAFile != "" && len(reloadedConfig.CAData) == 0 {
+					return nil, fmt.Errorf("authority certificate file %s is empty", reloadedConfig.CAFile)
+				}
+				if token != "" && len(reloadedConfig.CAData) == 0 {
+					return nil, fmt.Errorf("setting token requires authority certificates")
+				}
+				return &reloadedConfig.CertConfig, nil
 			},
 			options.Dialer,
 		)
 		if err != nil {
 			return nil, err
 		}
+		options.Dialer.TransportCredentials = newDynamicTLSCredentials(provider)
+		options.Dialer.TLSConfig = provider.Snapshot()
 	}
 
 	options.ServerHealthinessTimeout = config.ServerHealthinessTimeout

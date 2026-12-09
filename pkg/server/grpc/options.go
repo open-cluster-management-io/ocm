@@ -23,6 +23,7 @@ import (
 	cemetrics "open-cluster-management.io/sdk-go/pkg/cloudevents/server/grpc/metrics"
 	sdkgrpc "open-cluster-management.io/sdk-go/pkg/server/grpc"
 	grpcauthn "open-cluster-management.io/sdk-go/pkg/server/grpc/authn"
+	serverauthz "open-cluster-management.io/sdk-go/pkg/server/grpc/authz"
 
 	"open-cluster-management.io/ocm/pkg/server/services/addon/v1alpha1"
 	"open-cluster-management.io/ocm/pkg/server/services/addon/v1beta1"
@@ -77,6 +78,28 @@ func (o *GRPCServerOptions) Run(ctx context.Context, controllerContext *controll
 		return err
 	}
 
+	return o.runWithClients(ctx, clients, serverOptions)
+}
+
+// runWithClients builds the server before starting the informer factories. Building the
+// server registers every service informer on the shared informer factories, and
+// SharedInformerFactory.Start only starts informers that already exist. Starting clients
+// first can therefore leave service informers unstarted.
+func (o *GRPCServerOptions) runWithClients(
+	ctx context.Context,
+	clients *Clients,
+	serverOptions *sdkgrpc.GRPCServerOptions,
+) error {
+	server := o.newGRPCServer(ctx, clients, serverOptions)
+	go clients.Run(ctx)
+	return server.Run(ctx)
+}
+
+func (o *GRPCServerOptions) newGRPCServer(
+	ctx context.Context,
+	clients *Clients,
+	serverOptions *sdkgrpc.GRPCServerOptions,
+) *sdkgrpc.GRPCServer {
 	// initialize grpc broker and register services
 	grpcEventServer := cloudeventsgrpc.NewGRPCBroker(o.grpcBrokerOptions)
 	grpcEventServer.RegisterService(ctx, clusterce.ManagedClusterEventDataType,
@@ -99,19 +122,16 @@ func (o *GRPCServerOptions) Run(ctx context.Context, controllerContext *controll
 			clients.AddOnInformers.Addon().V1beta1().ManagedClusterAddOns().Lister(),
 		))
 
-	// start clients
-	go clients.Run(ctx)
-
-	// initialize and run grpc server
 	authorizer := grpcauthz.NewSARAuthorizer(clients.KubeClient)
 	return sdkgrpc.NewGRPCServer(serverOptions).
 		WithAuthenticator(grpcauthn.NewTokenAuthenticator(clients.KubeClient)).
 		WithAuthenticator(grpcauthn.NewMtlsAuthenticator()).
+		WithUnaryAuthorizer(serverauthz.NewCABundleAuthorizer()).
 		WithUnaryAuthorizer(authorizer).
 		WithStreamAuthorizer(authorizer).
+		WithCABundleService().
 		WithRegisterFunc(func(s *grpc.Server) {
 			pbv1.RegisterCloudEventServiceServer(s, grpcEventServer)
 		}).
-		WithExtraMetrics(cemetrics.CloudEventsGRPCMetrics()...).
-		Run(ctx)
+		WithExtraMetrics(cemetrics.CloudEventsGRPCMetrics()...)
 }

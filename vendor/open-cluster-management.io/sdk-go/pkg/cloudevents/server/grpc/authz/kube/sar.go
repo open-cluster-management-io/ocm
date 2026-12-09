@@ -77,11 +77,18 @@ func (s *SARAuthorizer) AuthorizeRequest(ctx context.Context, req any) (authz.De
 		return authz.DecisionDeny, ctx, err
 	}
 
+	if req == nil {
+		return deny(fmt.Errorf("missing event in request"))
+	}
+
 	pReq, ok := req.(*pbv1.PublishRequest)
 	if !ok {
-		return deny(fmt.Errorf("unsupported request type %T", req))
+		return authz.DecisionNoOpinion, ctx, nil
 	}
-	if pReq == nil || pReq.Event == nil {
+	if pReq == nil {
+		return deny(fmt.Errorf("missing event in request"))
+	}
+	if pReq.Event == nil {
 		return deny(fmt.Errorf("missing event in request"))
 	}
 
