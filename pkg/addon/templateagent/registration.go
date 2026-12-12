@@ -90,6 +90,18 @@ func (a *CRDTemplateAgentAddon) GetDesiredAddOnTemplate(addon *addonapiv1beta1.M
 	return a.getDesiredAddOnTemplateInner(cma.Name, configReferences)
 }
 
+// TemplateSPIFFESupportedFunc reads the spiffe-supported annotation of the add-on's template. A
+// template not found yet says no.
+func (a *CRDTemplateAgentAddon) TemplateSPIFFESupportedFunc() agent.SPIFFESupportedFunc {
+	return func(_ context.Context, cluster *clusterv1.ManagedCluster, addon *addonapiv1beta1.ManagedClusterAddOn) (bool, error) {
+		template, err := a.GetDesiredAddOnTemplate(addon, cluster.Name, a.addonName)
+		if err != nil || template == nil {
+			return false, err
+		}
+		return template.Annotations[addonapiv1alpha1.SPIFFESupportedAnnotationKey] == "true", nil
+	}
+}
+
 func (a *CRDTemplateAgentAddon) TemplateCSRConfigurationsFunc() agent.RegistrationConfigurationsFunc {
 
 	return func(ctx context.Context, cluster *clusterv1.ManagedCluster, addon *addonapiv1beta1.ManagedClusterAddOn,

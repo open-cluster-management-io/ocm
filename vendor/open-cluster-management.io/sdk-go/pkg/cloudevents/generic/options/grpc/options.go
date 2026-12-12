@@ -31,10 +31,12 @@ type GRPCDialer struct {
 	URL              string
 	KeepAliveOptions KeepAliveOptions
 	TLSConfig        *tls.Config
-	Token            string
-	ExtraDialOpts    []grpc.DialOption
-	mu               sync.Mutex       // Mutex to protect the connection.
-	conn             *grpc.ClientConn // Cached gRPC client connection.
+	// TransportCredentials, when set, are used instead of credentials.NewTLS(TLSConfig).
+	TransportCredentials credentials.TransportCredentials
+	Token                string
+	ExtraDialOpts        []grpc.DialOption
+	mu                   sync.Mutex       // Mutex to protect the connection.
+	conn                 *grpc.ClientConn // Cached gRPC client connection.
 }
 
 // KeepAliveOptions holds the keepalive options for the gRPC client.
@@ -65,9 +67,13 @@ func (d *GRPCDialer) Dial() (*grpc.ClientConn, error) {
 			PermitWithoutStream: d.KeepAliveOptions.PermitWithoutStream,
 		}))
 	}
-	if d.TLSConfig != nil {
+	if d.TLSConfig != nil || d.TransportCredentials != nil {
 		// Enable TLS
-		dialOpts = append(dialOpts, grpc.WithTransportCredentials(credentials.NewTLS(d.TLSConfig)))
+		creds := d.TransportCredentials
+		if creds == nil {
+			creds = credentials.NewTLS(d.TLSConfig)
+		}
+		dialOpts = append(dialOpts, grpc.WithTransportCredentials(creds))
 		if len(d.Token) != 0 {
 			perRPCCred := oauth.TokenSource{
 				TokenSource: oauth2.StaticTokenSource(&oauth2.Token{

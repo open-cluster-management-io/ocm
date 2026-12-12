@@ -8,6 +8,7 @@ import (
 	"k8s.io/klog/v2"
 
 	"open-cluster-management.io/addon-framework/pkg/addonfactory"
+	"open-cluster-management.io/addon-framework/pkg/agent"
 	addonapiv1alpha1 "open-cluster-management.io/api/addon/v1alpha1"
 	addonapiv1beta1 "open-cluster-management.io/api/addon/v1beta1"
 	clusterv1 "open-cluster-management.io/api/cluster/v1"
@@ -164,12 +165,14 @@ func (a *CRDTemplateAgentAddon) getBuiltinValues(
 
 func (a *CRDTemplateAgentAddon) getDefaultValues(
 	_ *clusterv1.ManagedCluster,
-	_ *addonapiv1beta1.ManagedClusterAddOn,
+	addon *addonapiv1beta1.ManagedClusterAddOn,
 	template *addonapiv1alpha1.AddOnTemplate) ([]string, addonfactory.Values, error) {
 	defaultValues := templateCRDDefaultValues{}
 
 	// TODO: hubKubeConfigSecret depends on the signer configuration in registration, and the registration is an array.
-	if template.Spec.Registration != nil {
+	// With the spiffe driver, the agent has no hub kubeconfig: the add-on framework mounts its
+	// <addon>-spiffe settings where the kubeconfig was, and there is no HUB_KUBECONFIG.
+	if template.Spec.Registration != nil && (!agent.UsesSPIFFE(addon) || !agent.DeclaresSPIFFESupport(addon)) {
 		defaultValues.HubKubeConfigPath = hubKubeconfigPath()
 	}
 
