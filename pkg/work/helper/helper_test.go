@@ -9,6 +9,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -902,8 +903,9 @@ func TestDeleteAppliedResourcesWithHostingOwner(t *testing.T) {
 	clusterRole := func(annotation string) *unstructured.Unstructured {
 		u := testingcommon.NewUnstructured("rbac.authorization.k8s.io/v1", "ClusterRole", "", "proto192", owner, other)
 		u.SetUID("cr-uid")
+		u.SetResourceVersion("7")
 		if annotation != "" {
-			u.SetAnnotations(map[string]string{hostingAddonAnnotation: annotation})
+			u.SetAnnotations(map[string]string{HostingAddonAnnotation: annotation})
 		}
 		return u
 	}
@@ -914,6 +916,7 @@ func TestDeleteAppliedResourcesWithHostingOwner(t *testing.T) {
 		name     string
 		live     string
 		expected string
+		replaced bool
 		verbs    []string
 	}{
 		{name: "owner still matches: deleted", live: "cluster-a/proto192", expected: "cluster-a/proto192", verbs: []string{"get", "delete"}},
@@ -921,17 +924,29 @@ func TestDeleteAppliedResourcesWithHostingOwner(t *testing.T) {
 			expected: "cluster-a/proto192", verbs: []string{"get", "patch"}},
 		{name: "owner annotation removed: kept, only our owner reference removed", live: "",
 			expected: "cluster-a/proto192", verbs: []string{"get", "patch"}},
+		{name: "replaced object keeps matching annotation and loses the stale Work reference",
+			live: "cluster-a/proto192", expected: "cluster-a/proto192", replaced: true, verbs: []string{"get", "patch"}},
 		{name: "not enforced: deleted as before", live: "cluster-b/proto192", expected: "", verbs: []string{"get", "delete"}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			client := fakedynamic.NewSimpleDynamicClient(runtime.NewScheme(), clusterRole(c.live))
-			_, errs := DeleteAppliedResourcesWithHostingOwner(t.Context(), tracked, "test", client, owner, c.expected)
+			live := clusterRole(c.live)
+			if c.replaced {
+				live.SetUID("replacement")
+			}
+			client := fakedynamic.NewSimpleDynamicClient(runtime.NewScheme(), live)
+			_, errs := DeleteAppliedResourcesWithHostingOwner(t.Context(), tracked, "test", client, owner, c.expected, nil)
 			if len(errs) != 0 {
 				t.Fatalf("errors: %v", errs)
 			}
 			actions := client.Actions()
 			testingcommon.AssertActions(t, actions, c.verbs...)
+			if c.verbs[1] == "delete" && c.expected != "" {
+				pre := actions[1].(clienttesting.DeleteAction).GetDeleteOptions().Preconditions
+				if pre == nil || pre.UID == nil || *pre.UID != live.GetUID() || pre.ResourceVersion == nil || *pre.ResourceVersion != live.GetResourceVersion() {
+					t.Fatalf("delete not bound to the checked object: %+v", pre)
+				}
+			}
 			if c.verbs[1] != "patch" {
 				return
 			}
@@ -948,4 +963,26 @@ func TestDeleteAppliedResourcesWithHostingOwner(t *testing.T) {
 			}
 		})
 	}
+	t.Run("delete conflict retries ownership check", func(t *testing.T) {
+		const expected = "cluster-a/proto192"
+		live := clusterRole(expected)
+		client := fakedynamic.NewSimpleDynamicClient(runtime.NewScheme(), live)
+		client.PrependReactor("delete", "clusterroles", func(clienttesting.Action) (bool, runtime.Object, error) {
+			live.SetAnnotations(nil)
+			live.SetResourceVersion("8")
+			if err := client.Tracker().Update(gvr, live, ""); err != nil {
+				t.Fatal(err)
+			}
+			return true, nil, apierrors.NewConflict(gvr.GroupResource(), live.GetName(), fmt.Errorf("resourceVersion changed"))
+		})
+		_, errs := DeleteAppliedResourcesWithHostingOwner(t.Context(), tracked, "test", client, owner, expected, nil)
+		if len(errs) != 1 || !apierrors.IsConflict(errs[0]) {
+			t.Fatalf("want retryable conflict, got %v", errs)
+		}
+		_, errs = DeleteAppliedResourcesWithHostingOwner(t.Context(), tracked, "test", client, owner, expected, nil)
+		if len(errs) != 0 {
+			t.Fatal(errs)
+		}
+		testingcommon.AssertActions(t, client.Actions(), "get", "delete", "get", "patch")
+	})
 }

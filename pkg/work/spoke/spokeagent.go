@@ -181,6 +181,8 @@ func (o *WorkAgentConfig) RunWorkloadAgent(ctx context.Context, controllerContex
 		hubWorkClient,
 		hubWorkInformer,
 		hubWorkInformer.Lister().ManifestWorks(o.agentOptions.SpokeClusterName),
+		spokeWorkInformerFactory.Work().V1().AppliedManifestWorks(),
+		hubHash,
 		conditionReader,
 		objectReader,
 		o.workOptions.MaxJSONRawLength,

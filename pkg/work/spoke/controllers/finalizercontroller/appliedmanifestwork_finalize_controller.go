@@ -22,7 +22,6 @@ import (
 	commonhelper "open-cluster-management.io/ocm/pkg/common/helpers"
 	"open-cluster-management.io/ocm/pkg/common/queue"
 	"open-cluster-management.io/ocm/pkg/work/helper"
-	"open-cluster-management.io/ocm/pkg/work/spoke/apply"
 	"open-cluster-management.io/ocm/pkg/work/spoke/objectreader"
 )
 
@@ -113,9 +112,13 @@ func (m *AppliedManifestWorkFinalizeController) syncAppliedManifestWork(ctx cont
 	if others, rbac := splitRBACResources(resources); len(others) != 0 {
 		resources, deferred = others, rbac
 	}
+	deleteOption, err := helper.HostingOrphanPolicy(appliedManifestWork)
+	if err != nil {
+		return err
+	}
 	resourcesPendingFinalization, errs := helper.DeleteAppliedResourcesWithHostingOwner(
 		ctx, resources, reason, m.spokeDynamicClient, *owner,
-		apply.ExpectedHostingOwner(appliedManifestWork.Labels))
+		helper.ExpectedHostingOwner(appliedManifestWork.Labels), deleteOption)
 	if len(errs) != 0 {
 		return utilerrors.NewAggregate(errs)
 	}

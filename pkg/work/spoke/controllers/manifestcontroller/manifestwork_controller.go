@@ -29,6 +29,7 @@ import (
 	"open-cluster-management.io/sdk-go/pkg/patcher"
 
 	commonhelper "open-cluster-management.io/ocm/pkg/common/helpers"
+	"open-cluster-management.io/ocm/pkg/work/helper"
 	"open-cluster-management.io/ocm/pkg/work/spoke/apply"
 	"open-cluster-management.io/ocm/pkg/work/spoke/auth"
 	"open-cluster-management.io/ocm/pkg/work/spoke/objectreader"
@@ -116,10 +117,22 @@ func NewManifestWorkController(
 	})
 	utilruntime.Must(err)
 
+	_, err = appliedManifestWorkInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+		DeleteFunc: func(obj interface{}) {
+			if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+				obj = tombstone.Obj
+			}
+			applied, ok := obj.(*workapiv1.AppliedManifestWork)
+			if ok && applied.Spec.HubHash == hubHash && applied.Labels[helper.HostingOwnerLabel] != "" {
+				syncCtx.Queue().Add(applied.Spec.ManifestWorkName)
+			}
+		},
+	})
+	utilruntime.Must(err)
+
 	return factory.New().
 		WithBareInformers(
 			manifestWorkInformer.Informer(),
-			// we do not need to reconcile with event of appliedemanifestwork, just ensure cache is synced.
 			appliedManifestWorkInformer.Informer(),
 		).
 		WithSyncContext(syncCtx).
@@ -166,9 +179,32 @@ func (m *ManifestWorkController) sync(ctx context.Context, controllerContext fac
 	}
 
 	// Apply appliedManifestWork
-	appliedManifestWork, err := m.applyAppliedManifestWork(ctx, manifestWork.Name, m.hubHash, m.agentID, manifestWork.Labels)
+	appliedManifestWork, err := m.applyAppliedManifestWork(ctx, manifestWork)
 	if err != nil {
 		return err
+	}
+	if appliedManifestWork.Labels[helper.HostingOwnerLabel] != "" && !appliedManifestWork.DeletionTimestamp.IsZero() {
+		controllerContext.Queue().AddAfter(manifestWorkName, ResyncInterval)
+		return nil
+	}
+	if owner := appliedManifestWork.Labels[helper.HostingOwnerLabel]; owner != manifestWork.Labels[helper.HostingOwnerLabel] {
+		meta.SetStatusCondition(&manifestWork.Status.Conditions, metav1.Condition{
+			Type: workapiv1.WorkApplied, Status: metav1.ConditionFalse, Reason: helper.HostingOwnerChanged,
+			Message:            fmt.Sprintf("Restore the hosting owner label %q or create a new ManifestWork", owner),
+			ObservedGeneration: manifestWork.Generation,
+		})
+		_, err = m.manifestWorkPatcher.PatchStatus(ctx, manifestWork, manifestWork.Status, oldManifestWork.Status)
+		return err
+	}
+	// With no manifests the normal rollup will not replace the rejection. Restore
+	// the empty Work's applied condition so its old resources can still be pruned.
+	if len(manifestWork.Spec.Workload.Manifests) == 0 {
+		if cond := meta.FindStatusCondition(manifestWork.Status.Conditions, workapiv1.WorkApplied); cond != nil && cond.Reason == helper.HostingOwnerChanged {
+			meta.SetStatusCondition(&manifestWork.Status.Conditions, metav1.Condition{
+				Type: workapiv1.WorkApplied, Status: metav1.ConditionTrue, Reason: "AppliedManifestWorkComplete",
+				Message: "Apply manifest work complete", ObservedGeneration: manifestWork.Generation,
+			})
+		}
 	}
 	newAppliedManifestWork := appliedManifestWork.DeepCopy()
 
@@ -188,17 +224,25 @@ func (m *ManifestWorkController) sync(ctx context.Context, controllerContext fac
 		}
 	}
 
-	// Update work status. On error, still patch the appliedmanifestwork status below: otherwise a resource
-	// created in this sync is not recorded, and it leaks if the next generation of the work drops it.
-	_, err = m.manifestWorkPatcher.PatchStatus(ctx, manifestWork, manifestWork.Status, oldManifestWork.Status)
-	if err != nil {
+	patchAppliedStatus := func() error {
+		_, err := m.appliedManifestWorkPatcher.PatchStatus(ctx, newAppliedManifestWork, newAppliedManifestWork.Status, appliedManifestWork.Status)
+		return err
+	}
+	claim := appliedManifestWork.Labels[helper.HostingOwnerLabel] != ""
+	if claim {
+		// Record acquired UIDs on the spoke even if publishing status on the hub fails.
+		if err := patchAppliedStatus(); err != nil {
+			return err
+		}
+	}
+	if _, err := m.manifestWorkPatcher.PatchStatus(ctx, manifestWork, manifestWork.Status, oldManifestWork.Status); err != nil {
 		errs = append(errs, err)
 	}
-
-	_, err = m.appliedManifestWorkPatcher.PatchStatus(
-		ctx, newAppliedManifestWork, newAppliedManifestWork.Status, appliedManifestWork.Status)
-	if err != nil {
-		errs = append(errs, err)
+	if !claim {
+		// Ordinary Works still record applied resources after a hub status conflict.
+		if err := patchAppliedStatus(); err != nil {
+			errs = append(errs, err)
+		}
 	}
 
 	if len(errs) > 0 {
@@ -211,31 +255,33 @@ func (m *ManifestWorkController) sync(ctx context.Context, controllerContext fac
 	return nil
 }
 
-func (m *ManifestWorkController) applyAppliedManifestWork(ctx context.Context, workName,
-	hubHash, agentID string, labels map[string]string) (*workapiv1.AppliedManifestWork, error) {
-	appliedManifestWorkName := fmt.Sprintf("%s-%s", m.hubHash, workName)
+func (m *ManifestWorkController) applyAppliedManifestWork(ctx context.Context, work *workapiv1.ManifestWork) (*workapiv1.AppliedManifestWork, error) {
+	appliedManifestWorkName := fmt.Sprintf("%s-%s", m.hubHash, work.Name)
 	requiredAppliedWork := &workapiv1.AppliedManifestWork{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:       appliedManifestWorkName,
-			Labels:     labels,
+			Labels:     work.Labels,
 			Finalizers: []string{workapiv1.AppliedManifestWorkFinalizer},
 		},
 		Spec: workapiv1.AppliedManifestWorkSpec{
-			HubHash:          hubHash,
-			ManifestWorkName: workName,
-			AgentID:          agentID,
+			HubHash:          m.hubHash,
+			ManifestWorkName: work.Name,
+			AgentID:          m.agentID,
 		},
 	}
 
 	appliedManifestWork, err := m.appliedManifestWorkLister.Get(appliedManifestWorkName)
-	switch {
-	case apierrors.IsNotFound(err):
-		return m.appliedManifestWorkClient.Create(ctx, requiredAppliedWork, metav1.CreateOptions{})
-
-	case err != nil:
+	if apierrors.IsNotFound(err) {
+		appliedManifestWork, err = m.appliedManifestWorkClient.Create(ctx, requiredAppliedWork, metav1.CreateOptions{})
+	}
+	if err != nil {
 		return nil, err
 	}
 
+	appliedManifestWork, err = helper.RecordHostingClaim(ctx, m.appliedManifestWorkClient, appliedManifestWork, work)
+	if err != nil {
+		return nil, err
+	}
 	_, err = m.appliedManifestWorkPatcher.PatchSpec(ctx, appliedManifestWork, requiredAppliedWork.Spec, appliedManifestWork.Spec)
 	return appliedManifestWork, err
 }

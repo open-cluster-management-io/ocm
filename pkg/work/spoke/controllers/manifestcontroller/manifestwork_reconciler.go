@@ -311,7 +311,13 @@ func (m *manifestworkReconciler) applyManifests(
 				workmetrics.ResourceApplyTotal.WithLabelValues(outcomeFailed).Inc()
 			}
 		} else {
-			existingResults[om.specIndex] = m.applyOneManifest(ctx, om, workSpec, workStatus, recorder, owner, wm, logApply, firstApply)
+			result := m.applyOneManifest(ctx, om, workSpec, workStatus, recorder, owner, wm, logApply, firstApply)
+			// A later retry can fail before it reads the object. Keep the UID
+			// acquired by an earlier attempt in this pass for finalization.
+			if wm.labels[helper.HostingOwnerLabel] != "" && result.Error != nil && result.Result == nil {
+				result.Result = existingResults[om.specIndex].Result
+			}
+			existingResults[om.specIndex] = result
 		}
 	}
 
@@ -374,7 +380,7 @@ func (m *manifestworkReconciler) applyOneManifest(
 	applier := m.appliers.GetApplier(strategy.Type)
 	// Prototype (enhancement 192): a Work labelled with an expected hosting owner applies its
 	// writable manifests through the ownership check.
-	if expected := apply.ExpectedHostingOwner(wm.labels); expected != "" &&
+	if expected := helper.ExpectedHostingOwner(wm.labels); expected != "" &&
 		strategy.Type != workapiv1.UpdateStrategyTypeReadOnly {
 		applier = m.appliers.GetHostingOwnerApplier(expected)
 	}
@@ -417,11 +423,15 @@ func allInCondition(conditionType string, manifests []workapiv1.ManifestConditio
 
 func buildAppliedStatusCondition(result applyResult, generation int64) metav1.Condition {
 	if result.Error != nil {
-		// Check if this is an ignoreFields processing error
+		// Report structured apply failures to consumers of the per-manifest condition.
 		reason := workapiv1.AppliedManifestFailed
 		message := fmt.Sprintf("Failed to apply manifest: %v", result.Error)
 
-		// Use type-safe error detection for IgnoreFieldError
+		var ownerConflict *apply.HostingOwnerConflictError
+		if errors.As(result.Error, &ownerConflict) {
+			reason = helper.HostingResourceConflict
+		}
+
 		var ignoreFieldErr *apply.IgnoreFieldError
 		if errors.As(result.Error, &ignoreFieldErr) {
 			reason = workapiv1.AppliedManifestSSAIgnoreFieldError

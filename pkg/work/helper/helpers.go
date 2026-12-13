@@ -192,16 +192,13 @@ func FindUntrackedResources(appliedResources, newAppliedResources []workapiv1.Ap
 
 // DeleteAppliedResources deletes all given applied resources and returns those pending for finalization
 // If the uid recorded in resources is different from what we get by client, ignore the deletion.
-// hostingAddonAnnotation is the ownership annotation of enhancement 192 (prototype).
-const hostingAddonAnnotation = "addon.open-cluster-management.io/hosting-addon"
-
 func DeleteAppliedResources(
 	ctx context.Context,
 	resources []workapiv1.AppliedManifestResourceMeta,
 	reason string,
 	dynamicClient dynamic.Interface,
 	owner metav1.OwnerReference) ([]workapiv1.AppliedManifestResourceMeta, []error) {
-	return DeleteAppliedResourcesWithHostingOwner(ctx, resources, reason, dynamicClient, owner, "")
+	return DeleteAppliedResourcesWithHostingOwner(ctx, resources, reason, dynamicClient, owner, "", nil)
 }
 
 // DeleteAppliedResourcesWithHostingOwner is DeleteAppliedResources for a Work that enforces a hosting
@@ -213,7 +210,7 @@ func DeleteAppliedResourcesWithHostingOwner(
 	reason string,
 	dynamicClient dynamic.Interface,
 	owner metav1.OwnerReference,
-	expectedOwner string) ([]workapiv1.AppliedManifestResourceMeta, []error) {
+	expectedOwner string, deleteOption *workapiv1.DeleteOption) ([]workapiv1.AppliedManifestResourceMeta, []error) {
 	var resourcesPendingFinalization []workapiv1.AppliedManifestResourceMeta
 	var errs []error
 
@@ -256,8 +253,9 @@ func DeleteAppliedResourcesWithHostingOwner(
 
 		// If there are still any other existing appliedManifestWorks owners, or the resource no longer
 		// belongs to the expected hosting owner, update ownerrefs only.
-		if existOtherAppliedManifestWorkOwners(owner, existingOwner) ||
-			(expectedOwner != "" && u.GetAnnotations()[hostingAddonAnnotation] != expectedOwner) {
+		claimChanged := expectedOwner != "" && (u.GetAnnotations()[HostingAddonAnnotation] != expectedOwner || resource.UID != string(u.GetUID()))
+		preserveOrphan := expectedOwner != "" && !OwnedByTheWork(gvr, resource.Namespace, resource.Name, deleteOption)
+		if existOtherAppliedManifestWorkOwners(owner, existingOwner) || claimChanged || preserveOrphan {
 			err := ApplyOwnerReferences(ctx, dynamicClient, gvr, u, *ownerCopy)
 			if err != nil {
 				errs = append(errs, fmt.Errorf(
@@ -280,20 +278,24 @@ func DeleteAppliedResourcesWithHostingOwner(
 
 		// delete the resource which is not deleted yet
 		uid := types.UID(resource.UID)
+		preconditions := &metav1.Preconditions{UID: &uid}
+		if expectedOwner != "" {
+			// A change of hosting owner need not change the UID.
+			rv := u.GetResourceVersion()
+			preconditions.ResourceVersion = &rv
+		}
 		err = dynamicClient.
 			Resource(gvr).
 			Namespace(resource.Namespace).
-			Delete(context.TODO(), resource.Name, metav1.DeleteOptions{
-				Preconditions: &metav1.Preconditions{
-					UID: &uid,
-				},
+			Delete(ctx, resource.Name, metav1.DeleteOptions{
+				Preconditions:     preconditions,
 				PropagationPolicy: &deletePolicy,
 			})
 		if errors.IsNotFound(err) {
 			continue
 		}
 		// forget this item if the UID precondition check fails
-		if errors.IsConflict(err) {
+		if errors.IsConflict(err) && expectedOwner == "" {
 			continue
 		}
 		if err != nil {

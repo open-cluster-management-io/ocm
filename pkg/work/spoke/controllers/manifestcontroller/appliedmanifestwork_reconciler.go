@@ -2,7 +2,9 @@ package manifestcontroller
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
+	"slices"
 	"sort"
 
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -55,8 +57,21 @@ func (m *appliedManifestWorkReconciler) reconcile(
 	// maintained by the manifest work.
 	var appliedResources []workapiv1.AppliedManifestResourceMeta
 	var errs []error
+	expectedOwner := helper.ExpectedHostingOwner(appliedManifestWork.Labels)
+	var trackedClaims map[workapiv1.ResourceIdentifier]types.UID
+	if expectedOwner != "" {
+		trackedClaims = make(map[workapiv1.ResourceIdentifier]types.UID, len(appliedManifestWork.Status.AppliedResources))
+		for _, previous := range appliedManifestWork.Status.AppliedResources {
+			trackedClaims[previous.ResourceIdentifier] = types.UID(previous.UID)
+		}
+	}
+
 	for _, result := range results {
-		uid, err := m.getUIDFromResult(ctx, result)
+		id := workapiv1.ResourceIdentifier{
+			Group: result.resourceMeta.Group, Resource: result.resourceMeta.Resource,
+			Namespace: result.resourceMeta.Namespace, Name: result.resourceMeta.Name,
+		}
+		uid, err := m.getUIDFromResult(ctx, result, trackedClaims, id)
 		switch {
 		case errors.IsNotFound(err):
 			logger.V(2).Info(
@@ -70,26 +85,26 @@ func (m *appliedManifestWorkReconciler) reconcile(
 			continue
 		}
 
+		if trackedClaims != nil && uid == "" {
+			continue
+		}
 		appliedResources = append(appliedResources, workapiv1.AppliedManifestResourceMeta{
-			ResourceIdentifier: workapiv1.ResourceIdentifier{
-				Group:     result.resourceMeta.Group,
-				Resource:  result.resourceMeta.Resource,
-				Namespace: result.resourceMeta.Namespace,
-				Name:      result.resourceMeta.Name,
-			},
-			Version: result.resourceMeta.Version,
-			UID:     string(uid),
+			ResourceIdentifier: id,
+			Version:            result.resourceMeta.Version,
+			UID:                string(uid),
 		})
+	}
+	noLongerMaintainedResources := helper.FindUntrackedResources(appliedManifestWork.Status.AppliedResources, appliedResources)
+	if trackedClaims != nil {
+		// A failed sibling or prune must not lose a newly acquired UID. Keep
+		// previous entries until their cleanup has succeeded.
+		appliedManifestWork.Status.AppliedResources = append(slices.Clone(appliedResources), noLongerMaintainedResources...)
 	}
 	if len(errs) != 0 {
 		return manifestWork, appliedManifestWork, results, utilerrors.NewAggregate(errs)
 	}
 
 	owner := helper.NewAppliedManifestWorkOwner(appliedManifestWork)
-
-	// delete applied resources which are no longer maintained by manifest work
-	noLongerMaintainedResources := helper.FindUntrackedResources(appliedManifestWork.Status.AppliedResources, appliedResources)
-
 	reason := fmt.Sprintf("it is no longer maintained by manifestwork %s", manifestWork.Name)
 
 	// unregister from objectReader
@@ -98,7 +113,7 @@ func (m *appliedManifestWorkReconciler) reconcile(
 
 	resourcesPendingFinalization, errs := helper.DeleteAppliedResourcesWithHostingOwner(
 		ctx, noLongerMaintainedResources, reason, m.spokeDynamicClient, *owner,
-		apply.ExpectedHostingOwner(manifestWork.Labels))
+		expectedOwner, manifestWork.Spec.DeleteOption)
 	if len(errs) != 0 {
 		return manifestWork, appliedManifestWork, results, utilerrors.NewAggregate(errs)
 	}
@@ -141,9 +156,16 @@ func (m *appliedManifestWorkReconciler) reconcile(
 	return manifestWork, appliedManifestWork, results, nil
 }
 
-// getUIDFromResult get uid of the resource from result at first, call api to get if it is not in the result
-func (m *appliedManifestWorkReconciler) getUIDFromResult(ctx context.Context, result applyResult) (types.UID, error) {
-	if result.Error == nil {
+// Ordinary Works can discover a UID by name. Claims must have acquired the UID during apply.
+func (m *appliedManifestWorkReconciler) getUIDFromResult(ctx context.Context, result applyResult,
+	trackedClaims map[workapiv1.ResourceIdentifier]types.UID, id workapiv1.ResourceIdentifier) (types.UID, error) {
+	var conflict *apply.HostingOwnerConflictError
+	if previous := trackedClaims[id]; previous != "" && stderrors.As(result.Error, &conflict) {
+		// A restored copy can carry this Work's reference. A rejected claim
+		// does not transfer the previous claim to that replacement UID.
+		return previous, nil
+	}
+	if result.Error == nil || trackedClaims != nil {
 		accessor, err := meta.Accessor(result.Result)
 		if err == nil && accessor.GetUID() != "" {
 			return accessor.GetUID(), nil
@@ -157,6 +179,12 @@ func (m *appliedManifestWorkReconciler) getUIDFromResult(ctx context.Context, re
 	}
 	if len(gvr.Resource) == 0 || len(gvr.Version) == 0 || len(result.resourceMeta.Name) == 0 {
 		return "", fmt.Errorf("resource with key %s/%s not found", result.resourceMeta.Namespace, result.resourceMeta.Name)
+	}
+
+	if trackedClaims != nil {
+		// Only a checked apply result may introduce a UID. Preserve a previous claim
+		// on failure so finalization can detach this Work even after ownership changes.
+		return trackedClaims[id], nil
 	}
 
 	// get object if cannot get the object from the result.
