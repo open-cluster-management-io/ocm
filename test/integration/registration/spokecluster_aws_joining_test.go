@@ -136,7 +136,7 @@ var _ = Describe("Joining Process for aws flow", Ordered, func() {
 				if hubUser.Exec.APIVersion != "client.authentication.k8s.io/v1beta1" {
 					return fmt.Errorf("user exec plugin apiVersion is invalid")
 				}
-				if hubUser.Exec.Command != "/awscli/dist/aws" {
+				if hubUser.Exec.Command != awsirsa.EKSTokenCommand {
 					return fmt.Errorf("user exec plugin command is invalid")
 				}
 
@@ -146,7 +146,7 @@ var _ = Describe("Joining Process for aws flow", Ordered, func() {
 				if !contains(hubUser.Exec.Args, fmt.Sprintf("arn:aws:iam::%s:role/ocm-hub-%s", hubClusterAccountId, managedClusterRoleSuffix)) ||
 					!contains(hubUser.Exec.Args, hubClusterName) ||
 					!contains(hubUser.Exec.Args, awsRegion) {
-					return fmt.Errorf("aws get-token command is not well formed")
+					return fmt.Errorf("eks-token command is not well formed: %v", hubUser.Exec.Args)
 				}
 
 				bootstrapKubeConfig, err := clientcmd.LoadFromFile(agentOptions.BootstrapKubeconfig)

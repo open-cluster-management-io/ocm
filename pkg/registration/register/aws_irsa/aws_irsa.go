@@ -33,6 +33,11 @@ const (
 	TLSCertFile                 = "tls.crt"
 	ManagedClusterArn           = "managed-cluster-arn"
 	ManagedClusterIAMRoleSuffix = "managed-cluster-iam-role-suffix"
+
+	// EKSTokenCommand is the exec credential plugin (cmd/eks-token) that the hub kubeconfig
+	// runs to get a bearer token. It is shipped in the registration, work and
+	// registration-operator images, since all of them build hub clients from this kubeconfig.
+	EKSTokenCommand = "/eks-token"
 )
 
 type AWSIRSADriver struct {
@@ -76,19 +81,16 @@ func (c *AWSIRSADriver) BuildKubeConfigFromTemplate(kubeConfig *clientcmdapi.Con
 	kubeConfig.AuthInfos = map[string]*clientcmdapi.AuthInfo{register.DefaultKubeConfigAuth: {
 		Exec: &clientcmdapi.ExecConfig{
 			APIVersion: "client.authentication.k8s.io/v1beta1",
-			Command:    "/awscli/dist/aws",
+			Command:    EKSTokenCommand,
 			Args: []string{
 				"--region",
 				awsRegion,
-				"eks",
-				"get-token",
 				"--cluster-name",
 				hubClusterName,
-				"--output",
-				"json",
-				"--role",
+				"--role-arn",
 				helpers.BuildIamRoleArn(awsPartition, hubClusterAccountId, fmt.Sprintf("ocm-hub-%s", c.managedClusterRoleSuffix)),
 			},
+			InteractiveMode: clientcmdapi.NeverExecInteractiveMode,
 		},
 	}}
 	return kubeConfig

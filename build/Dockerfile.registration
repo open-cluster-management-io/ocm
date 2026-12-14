@@ -19,6 +19,12 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
     GO_BUILD_PACKAGES=./cmd/server \
     make build --warn-undefined-variables
 
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    GOOS=${OS} \
+    GOARCH=${ARCH} \
+    GO_BUILD_PACKAGES=./cmd/eks-token \
+    make build --warn-undefined-variables
+
 # ubi-minimal ships libz.so.1 (and other common shared libraries), which the AWS CLI —
 # mounted at /awscli via an initContainer and spawned by the awsirsa registration
 # driver as an ExecCredential plugin — dynamically links against. On ubi-micro the
@@ -28,5 +34,6 @@ ENV USER_UID=10001
 
 COPY --from=builder /go/src/open-cluster-management.io/ocm/registration /
 COPY --from=builder /go/src/open-cluster-management.io/ocm/server /
+COPY --from=builder /go/src/open-cluster-management.io/ocm/eks-token /
 
 USER ${USER_UID}
