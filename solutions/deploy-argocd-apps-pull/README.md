@@ -1,4 +1,6 @@
-# OCM Argo CD Basic Pull Model
+<a id="ocm-argo-cd-basic-pull-model"></a>
+
+# OCM Argo CD ManifestWork Pull Model
 The [Open Cluster Management (OCM)](https://open-cluster-management.io/)
 [Argo CD](https://argo-cd.readthedocs.io/en/stable/) add-on uses the hub-spoke pattern
 or pull model mechanism for decentralized resource delivery to remote clusters.
@@ -32,7 +34,9 @@ The OCM agent on the Managed cluster will see the ManifestWork on the Hub cluste
 The Managed cluster with the OCM Argo CD add-on enabled will automatically have an Argo CD instance installed.
 The Argo CD application controller from the instance will be able to reconcile the Application CR on the managed cluster.
 
-## OCM Argo CD Advanced Pull Model
+<a id="ocm-argo-cd-advanced-pull-model"></a>
+
+## OCM Argo CD Agent Pull Model
 
 See [argocd-pull-integration](https://github.com/open-cluster-management-io/argocd-pull-integration)
 for more details.

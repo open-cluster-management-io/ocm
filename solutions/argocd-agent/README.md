@@ -1,4 +1,6 @@
-# OCM Argo CD Advanced Pull Model (Argo CD Agent)
+<a id="ocm-argo-cd-advanced-pull-model-argo-cd-agent"></a>
+
+# OCM Argo CD Agent Pull Model
 
 
 ## Table of Contents
