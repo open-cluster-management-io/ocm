@@ -11,9 +11,16 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
     GO_BUILD_PACKAGES=./cmd/registration-operator \
     make build --warn-undefined-variables
 
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    GOOS=${OS} \
+    GOARCH=${ARCH} \
+    GO_BUILD_PACKAGES=./cmd/eks-token \
+    make build --warn-undefined-variables
+
 FROM registry.access.redhat.com/ubi9/ubi-minimal:latest
 ENV USER_UID=10001
 
 COPY --from=builder /go/src/open-cluster-management.io/ocm/registration-operator /
+COPY --from=builder /go/src/open-cluster-management.io/ocm/eks-token /
 
 USER ${USER_UID}

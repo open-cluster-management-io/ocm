@@ -5,6 +5,7 @@
 /registration-operator
 /addon
 /server
+/eks-token
 
 *.exe
 *.dll
