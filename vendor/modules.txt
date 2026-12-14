@@ -1165,7 +1165,7 @@ gopkg.in/natefinch/lumberjack.v2
 # gopkg.in/yaml.v2 v2.4.0
 ## explicit; go 1.15
 gopkg.in/yaml.v2
-# helm.sh/helm/v3 v3.22.1
+# helm.sh/helm/v3 v3.22.2
 ## explicit; go 1.26.0
 helm.sh/helm/v3/internal/sympath
 helm.sh/helm/v3/internal/version
