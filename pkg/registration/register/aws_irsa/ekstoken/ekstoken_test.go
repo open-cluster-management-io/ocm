@@ -55,6 +55,7 @@ func TestGenerate(t *testing.T) {
 		{name: "commercial", region: "us-west-2", wantHost: "sts.us-west-2.amazonaws.com"},
 		{name: "china", region: "cn-north-1", wantHost: "sts.cn-north-1.amazonaws.com.cn"},
 		{name: "govcloud", region: "us-gov-west-1", wantHost: "sts.us-gov-west-1.amazonaws.com"},
+		{name: "iso", region: "us-iso-east-1", wantHost: "sts.us-iso-east-1.c2s.ic.gov"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

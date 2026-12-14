@@ -42,3 +42,22 @@ func TestRunWritesExecCredential(t *testing.T) {
 		t.Errorf("unexpected output: %s", out.String())
 	}
 }
+
+// Agents write these exact arguments into the hub kubeconfig secret (see
+// BuildKubeConfigFromTemplate in pkg/registration/register/aws_irsa), and secrets
+// outlive the agent that wrote them. If this test needs changing, old secrets break.
+func TestFlagsWrittenByAgentsStillParse(t *testing.T) {
+	args := []string{
+		"--region", "us-west-2",
+		"--cluster-name", "hub",
+		"--role-arn", "arn:aws:iam::123456789012:role/ocm-hub-abc",
+	}
+	o, err := parseFlags(args)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := options{region: "us-west-2", clusterName: "hub", roleARN: "arn:aws:iam::123456789012:role/ocm-hub-abc"}
+	if o != want {
+		t.Errorf("got %+v, want %+v", o, want)
+	}
+}
