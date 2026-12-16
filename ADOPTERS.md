@@ -19,6 +19,7 @@ The list includes but is not limited to:
 | End user | Groww | 2025 | [Link](https://groww.in/) | Groww uses OCM to deploy application workloads across multiple clusters for cell-based deployment architecture. They built a custom rollout controller on top of OCM that generates ManifestWork in a progressive fashion with manual control from a human operator. |
 | Integration | KubeStellar Console | 2025 | [Link](https://console.kubestellar.io) | KubeStellar Console is a standalone multi-cluster Kubernetes dashboard with 30+ dashboards, 150+ monitoring cards, AI-guided install missions, and a marketplace. It includes a guided install mission for OCM that walks users through installation with pre-flight checks, validation, troubleshooting, and rollback. |
 | End user, Contributor | VESSL AI | 2025 | [Link](https://vessl.ai) | VESSL AI uses OCM for multi-cluster management in VESSL Cloud, its managed GPU cloud for AI training and inference. GPU clusters across multiple cloud providers register to a central OCM hub, which VESSL AI uses to onboard clusters and place workloads across the fleet. |
+| End user, Contributor | Salesforce | 2025 | [Link](https://www.salesforce.com/) | Salesforce uses OCM to distribute services across multiple Kubernetes clusters for high availability. |
 
 Additional non-public adopters exist as well.
 
