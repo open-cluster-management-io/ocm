@@ -283,13 +283,13 @@ func (s *pluginScheduler) Schedule(
 
 	}
 
-	// 4. Sort clusters by score, if score is equal, sort by name
+	// 4. Sort clusters by score; equal scores are ordered by the Placement's clusterOrder.
+	tieBreakLess := clusterOrderLess(placement)
 	sort.SliceStable(filtered, func(i, j int) bool {
 		if scoreSum[filtered[i].Name] == scoreSum[filtered[j].Name] {
-			return filtered[i].Name < filtered[j].Name
-		} else {
-			return scoreSum[filtered[i].Name] > scoreSum[filtered[j].Name]
+			return tieBreakLess(filtered[i].Name, filtered[j].Name)
 		}
+		return scoreSum[filtered[i].Name] > scoreSum[filtered[j].Name]
 	})
 
 	results.feasibleClusters = filtered
