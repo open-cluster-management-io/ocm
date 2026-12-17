@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/dynamic/dynamicinformer"
 	"k8s.io/client-go/tools/cache"
@@ -36,6 +37,9 @@ type ObjectReader interface {
 
 	// UnRegisterInformer unregister the informer from the ObjectReader
 	UnRegisterInformer(workName string, resourceMeta workapiv1.ManifestResourceMeta) error
+
+	// PruneWorkInformers releases observation-only watches as well as watches for applied resources.
+	PruneWorkInformers(workName string, keep []workapiv1.ManifestResourceMeta) error
 }
 
 // ObjectReader reads spoke resources using informer-based caching or direct dynamic client calls.
@@ -232,6 +236,31 @@ func (o *objectReader) UnRegisterInformer(workName string, resourceMeta workapiv
 		name:                 resourceMeta.Name,
 		workName:             workName,
 	}
+	return o.removeRegistration(key, regKey)
+}
+
+func (o *objectReader) PruneWorkInformers(workName string, keep []workapiv1.ManifestResourceMeta) error {
+	wanted := sets.New[registrationKey]()
+	for _, meta := range keep {
+		wanted.Insert(registrationKey{GroupVersionResource: schema.GroupVersionResource{Group: meta.Group, Version: meta.Version, Resource: meta.Resource},
+			namespace: meta.Namespace, name: meta.Name, workName: workName})
+	}
+	o.Lock()
+	defer o.Unlock()
+	for key, informer := range o.informers {
+		for registration := range informer.registrations {
+			if registration.workName == workName && !wanted.Has(registration) {
+				if err := o.removeRegistration(key, registration); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// The caller holds the write lock.
+func (o *objectReader) removeRegistration(key informerKey, regKey registrationKey) error {
 	informer, found := o.informers[key]
 	if !found {
 		return nil
