@@ -1,8 +1,18 @@
 package grpc
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
 	"net"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,9 +25,11 @@ import (
 	certutil "k8s.io/client-go/util/cert"
 	"k8s.io/client-go/util/keyutil"
 
+	ocmfeature "open-cluster-management.io/api/feature"
 	operatorv1 "open-cluster-management.io/api/operator/v1"
 
 	testingcommon "open-cluster-management.io/ocm/pkg/common/testing"
+	"open-cluster-management.io/ocm/pkg/features"
 )
 
 func TestSignCSR(t *testing.T) {
@@ -137,11 +149,21 @@ func TestSignCSR(t *testing.T) {
 				}
 			}
 
+			dir := t.TempDir()
+			caFile := filepath.Join(dir, "tls.crt")
+			caKeyFile := filepath.Join(dir, "tls.key")
+			if err := os.WriteFile(caFile, ca, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(caKeyFile, key, 0600); err != nil {
+				t.Fatal(err)
+			}
+
 			ctrl := &csrSignController{
 				kubeClient: csrClient,
 				csrLister:  csrInformer.Lister(),
-				caData:     ca,
-				caKey:      key,
+				caFile:     caFile,
+				caKeyFile:  caKeyFile,
 				duration:   1 * time.Hour,
 			}
 
@@ -301,5 +323,228 @@ func TestGetCSRInfo(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func newApprovedGRPCCSR(t *testing.T, name string) *certificatesv1.CertificateSigningRequest {
+	t.Helper()
+	clientKey, err := keyutil.MakeEllipticPrivateKeyPEM()
+	if err != nil {
+		t.Fatalf("failed to make key: %v", err)
+	}
+	privateKey, err := keyutil.ParsePrivateKeyPEM(clientKey)
+	if err != nil {
+		t.Fatalf("failed to parse key: %v", err)
+	}
+	request, err := certutil.MakeCSR(privateKey, &pkix.Name{CommonName: name, Organization: []string{"test"}}, []string{"test.localhost"}, nil)
+	if err != nil {
+		t.Fatalf("failed to make CSR: %v", err)
+	}
+	return &certificatesv1.CertificateSigningRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec: certificatesv1.CertificateSigningRequestSpec{
+			Usages:     []certificatesv1.KeyUsage{certificatesv1.UsageClientAuth},
+			SignerName: operatorv1.GRPCAuthSigner,
+			Username:   "system:open-cluster-management:test",
+			Request:    request,
+		},
+		Status: certificatesv1.CertificateSigningRequestStatus{
+			Conditions: []certificatesv1.CertificateSigningRequestCondition{{Type: certificatesv1.CertificateApproved}},
+		},
+	}
+}
+
+func writeSignerFiles(t *testing.T, dir, name string, certPEM, keyPEM []byte) (string, string) {
+	t.Helper()
+	certFile := filepath.Join(dir, name+".crt")
+	keyFile := filepath.Join(dir, name+".key")
+	if err := os.WriteFile(certFile, certPEM, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyFile, keyPEM, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return certFile, keyFile
+}
+
+func generateTestCA(t *testing.T, commonName string) ([]byte, []byte) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber:          big.NewInt(time.Now().UnixNano()),
+		Subject:               pkix.Name{CommonName: commonName},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(365 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+}
+
+func parseSigningCACert(t *testing.T, certPEM []byte) *x509.Certificate {
+	t.Helper()
+	block, _ := pem.Decode(certPEM)
+	if block == nil {
+		t.Fatal("failed to decode CA certificate PEM")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cert
+}
+
+func signedCSRCertificate(t *testing.T, client *kubefake.Clientset, name string) *x509.Certificate {
+	t.Helper()
+	csr, err := client.CertificatesV1().CertificateSigningRequests().Get(t.Context(), name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, _ := pem.Decode(csr.Status.Certificate)
+	if block == nil {
+		t.Fatalf("CSR %q has no signed certificate", name)
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cert
+}
+
+func TestNewGRPCHubDriverFailsFastOnSignerCertKeyProblems(t *testing.T) {
+	if err := features.HubMutableFeatureGate.Add(ocmfeature.DefaultHubRegistrationFeatureGates); err != nil {
+		t.Fatal(err)
+	}
+	ca1, key1 := generateTestCA(t, "ca1")
+	ca2, key2 := generateTestCA(t, "ca2")
+	_ = ca2
+	_ = key1
+
+	kubeClient := kubefake.NewSimpleClientset()
+	kubeInformers := informers.NewSharedInformerFactory(kubeClient, 10*time.Minute)
+
+	t.Run("missing signer files", func(t *testing.T) {
+		dir := t.TempDir()
+		_, err := NewGRPCHubDriver(kubeClient, kubeInformers, filepath.Join(dir, "missing.key"), filepath.Join(dir, "missing.crt"), time.Hour, nil)
+		if err == nil || !strings.Contains(err.Error(), "failed to read CA cert file") {
+			t.Fatalf("expected fail-fast cert read error, got %v", err)
+		}
+	})
+
+	t.Run("mismatched signer pair", func(t *testing.T) {
+		certFile, keyFile := writeSignerFiles(t, t.TempDir(), "signer", ca1, key2)
+		_, err := NewGRPCHubDriver(kubeClient, kubeInformers, keyFile, certFile, time.Hour, nil)
+		if err == nil || !strings.Contains(err.Error(), "signer cert/key pair mismatch") {
+			t.Fatalf("expected fail-fast pair validation error, got %v", err)
+		}
+	})
+}
+
+func TestCSRSignControllerReloadsSignerFilesWithoutRecreation(t *testing.T) {
+	ca1, key1 := generateTestCA(t, "ca1")
+	ca2, key2 := generateTestCA(t, "ca2")
+	ca1Cert := parseSigningCACert(t, ca1)
+	ca2Cert := parseSigningCACert(t, ca2)
+
+	csr1 := newApprovedGRPCCSR(t, "csr-1")
+	client := kubefake.NewSimpleClientset(csr1.DeepCopy())
+	csrFactory := informers.NewSharedInformerFactory(client, 10*time.Minute)
+	csrInformer := csrFactory.Certificates().V1().CertificateSigningRequests()
+	if err := csrInformer.Informer().GetStore().Add(csr1.DeepCopy()); err != nil {
+		t.Fatal(err)
+	}
+
+	certFile, keyFile := writeSignerFiles(t, t.TempDir(), "signer", ca1, key1)
+	ctrl := &csrSignController{
+		kubeClient: client,
+		csrLister:  csrInformer.Lister(),
+		caFile:     certFile,
+		caKeyFile:  keyFile,
+		duration:   time.Hour,
+	}
+
+	if err := ctrl.sync(t.Context(), testingcommon.NewFakeSyncContext(t, csr1.Name), csr1.Name); err != nil {
+		t.Fatal(err)
+	}
+	signedByCA1 := signedCSRCertificate(t, client, csr1.Name)
+	if err := signedByCA1.CheckSignatureFrom(ca1Cert); err != nil {
+		t.Fatalf("expected first CSR to be signed by CA1: %v", err)
+	}
+
+	// Hot swap the mounted signer secret without recreating the controller.
+	if err := os.WriteFile(certFile, ca2, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyFile, key2, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	csr2 := newApprovedGRPCCSR(t, "csr-2")
+	if _, err := client.CertificatesV1().CertificateSigningRequests().Create(t.Context(), csr2.DeepCopy(), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := csrInformer.Informer().GetStore().Add(csr2.DeepCopy()); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.sync(t.Context(), testingcommon.NewFakeSyncContext(t, csr2.Name), csr2.Name); err != nil {
+		t.Fatal(err)
+	}
+	signedByCA2 := signedCSRCertificate(t, client, csr2.Name)
+	if err := signedByCA2.CheckSignatureFrom(ca2Cert); err != nil {
+		t.Fatalf("expected second CSR to be signed by CA2 after hot swap: %v", err)
+	}
+}
+
+func TestLoadSignerPEMWithRetryRecoversFromTornPair(t *testing.T) {
+	ca1, key1 := generateTestCA(t, "ca1")
+	_, key2 := generateTestCA(t, "ca2")
+
+	dir := t.TempDir()
+	certFile, keyFile := writeSignerFiles(t, dir, "signer", ca1, key2)
+
+	// Simulate kubelet switching the projected volume between the two reads:
+	// the first pair is cert(CA1)+key(CA2), then the pair becomes consistent.
+	go func() {
+		time.Sleep(60 * time.Millisecond)
+		_ = os.WriteFile(keyFile, key1, 0600)
+	}()
+
+	// Use a retry delay much longer than the concurrent swap so the write
+	// reliably lands between attempts even when the test binary is under load.
+	gotCert, gotKey, err := loadSignerPEMWithRetryDelay(t.Context(), certFile, keyFile, time.Second)
+	if err != nil {
+		t.Fatalf("expected transient torn pair to recover, got %v", err)
+	}
+	if _, err := tls.X509KeyPair(gotCert, gotKey); err != nil {
+		t.Fatalf("expected a matched pair after retry, got %v", err)
+	}
+}
+
+func TestLoadSignerPEMWithRetryPersistentMismatch(t *testing.T) {
+	ca1, _ := generateTestCA(t, "ca1")
+	_, key2 := generateTestCA(t, "ca2")
+
+	certFile, keyFile := writeSignerFiles(t, t.TempDir(), "signer", ca1, key2)
+	_, _, err := loadSignerPEMWithRetry(t.Context(), certFile, keyFile)
+	if err == nil {
+		t.Fatal("expected persistent mismatch error")
+	}
+	for _, expected := range []string{"failed to load matching signer cert/key", filepath.Base(certFile), filepath.Base(keyFile), "mismatch"} {
+		if !strings.Contains(err.Error(), expected) {
+			t.Errorf("expected error %q to contain %q", err, expected)
+		}
 	}
 }

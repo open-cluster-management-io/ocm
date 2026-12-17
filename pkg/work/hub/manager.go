@@ -77,7 +77,7 @@ func (c *WorkHubManagerConfig) RunWorkHubManager(ctx context.Context, controller
 
 		watcherStore = store.NewSourceInformerWatcherStore(ctx)
 
-		_, config, err := builder.NewConfigLoader(c.workOptions.WorkDriver, c.workOptions.WorkDriverConfig).LoadConfig()
+		_, config, err := builder.NewConfigLoader(c.workOptions.WorkDriver, c.workOptions.WorkDriverConfig).LoadConfigWithContext(ctx)
 		if err != nil {
 			return err
 		}

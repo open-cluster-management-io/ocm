@@ -620,7 +620,7 @@ github.com/openshift/api/template
 github.com/openshift/api/template/v1
 github.com/openshift/api/user
 github.com/openshift/api/user/v1
-# github.com/openshift/build-machinery-go v0.0.0-20250602125535-1b6d00b8c37c
+# github.com/openshift/build-machinery-go v0.0.0-20260902143904-520f675c892b
 ## explicit; go 1.22.0
 github.com/openshift/build-machinery-go
 github.com/openshift/build-machinery-go/make
@@ -1985,7 +1985,7 @@ open-cluster-management.io/addon-framework/pkg/agent/v1alpha1
 open-cluster-management.io/addon-framework/pkg/assets
 open-cluster-management.io/addon-framework/pkg/index
 open-cluster-management.io/addon-framework/pkg/utils
-# open-cluster-management.io/api v1.4.1-0.20261119191600-32701950496c
+# open-cluster-management.io/api v1.4.1-0.20261208022146-346b7672936f
 ## explicit; go 1.26.0
 open-cluster-management.io/api/addon/v1alpha1
 open-cluster-management.io/api/addon/v1beta1
@@ -2058,7 +2058,7 @@ open-cluster-management.io/api/operator/v1
 open-cluster-management.io/api/utils/work/v1/workapplier
 open-cluster-management.io/api/work/v1
 open-cluster-management.io/api/work/v1alpha1
-# open-cluster-management.io/sdk-go v1.5.1
+# open-cluster-management.io/sdk-go v1.5.2-0.20261209163200-658bb6c7502a
 ## explicit; go 1.26.0
 open-cluster-management.io/sdk-go/pkg/apis/cluster/v1alpha1
 open-cluster-management.io/sdk-go/pkg/apis/cluster/v1beta1
@@ -2122,6 +2122,7 @@ open-cluster-management.io/sdk-go/pkg/server/grpc
 open-cluster-management.io/sdk-go/pkg/server/grpc/authn
 open-cluster-management.io/sdk-go/pkg/server/grpc/authz
 open-cluster-management.io/sdk-go/pkg/server/grpc/metrics
+open-cluster-management.io/sdk-go/pkg/server/grpc/protobuf/v1
 open-cluster-management.io/sdk-go/pkg/testing
 open-cluster-management.io/sdk-go/pkg/tls
 open-cluster-management.io/sdk-go/test/integration/cloudevents/util

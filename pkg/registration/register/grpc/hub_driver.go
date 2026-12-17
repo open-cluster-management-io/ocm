@@ -2,6 +2,7 @@ package grpc
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
@@ -60,12 +61,10 @@ func NewGRPCHubDriver(
 		))
 	}
 
-	caData, err := os.ReadFile(caFile)
-	if err != nil {
-		return nil, err
-	}
-	caKey, err := os.ReadFile(caKeyFile)
-	if err != nil {
+	// Fail fast when the signer secret is not readable or its cert/key do not match.
+	// The controller reloads these files on every signing attempt so that a rotated
+	// projected secret is picked up without restarting the registration-controller.
+	if _, _, err := loadSignerPEM(caFile, caKeyFile); err != nil {
 		return nil, err
 	}
 	return &GRPCHubDriver{
@@ -80,7 +79,7 @@ func NewGRPCHubDriver(
 		csrSignController: newCSRSignController(
 			kubeClient,
 			kubeInformers.Certificates().V1().CertificateSigningRequests(),
-			caKey, caData, duration,
+			caKeyFile, caFile, duration,
 		),
 	}, nil
 }
@@ -97,8 +96,8 @@ func (c *GRPCHubDriver) Accept(_ *clusterv1.ManagedCluster) bool {
 type csrSignController struct {
 	kubeClient kubernetes.Interface
 	csrLister  certificatesv1listers.CertificateSigningRequestLister
-	caKey      []byte
-	caData     []byte
+	caFile     string
+	caKeyFile  string
 	duration   time.Duration
 }
 
@@ -106,14 +105,14 @@ type csrSignController struct {
 func newCSRSignController(
 	kubeClient kubernetes.Interface,
 	csrInformer certificatesv1informers.CertificateSigningRequestInformer,
-	caKey, caData []byte,
+	caKeyFile, caFile string,
 	duration time.Duration,
 ) factory.Controller {
 	c := &csrSignController{
 		kubeClient: kubeClient,
 		csrLister:  csrInformer.Lister(),
-		caKey:      caKey,
-		caData:     caData,
+		caFile:     caFile,
+		caKeyFile:  caKeyFile,
 		duration:   duration,
 	}
 	return factory.New().
@@ -170,7 +169,15 @@ func (c *csrSignController) sync(ctx context.Context, syncCtx factory.SyncContex
 		return nil
 	}
 
-	signerFunc := sdkhelpers.CSRSignerWithExpiry(c.caKey, c.caData, c.duration)
+	// Load the signer only after every precondition passed. A projected secret can
+	// be atomically swapped between reading the cert and the key, so retry a few
+	// times to avoid signing with a torn cert/key pair.
+	caData, caKey, err := loadSignerPEMWithRetry(ctx, c.caFile, c.caKeyFile)
+	if err != nil {
+		return err
+	}
+
+	signerFunc := sdkhelpers.CSRSignerWithExpiry(caKey, caData, c.duration)
 	csr.Status.Certificate = signerFunc(csr)
 	if len(csr.Status.Certificate) == 0 {
 		return fmt.Errorf("invalid client certificate generated for csr %q", csr.Name)
@@ -222,6 +229,52 @@ func extractOrganizationsFromCSR(csrRequest []byte) []string {
 	}
 
 	return x509cr.Subject.Organization
+}
+
+const (
+	signerLoadMaxRetries = 3
+	signerLoadRetryDelay = 100 * time.Millisecond
+)
+
+func loadSignerPEMWithRetry(ctx context.Context, caFile, caKeyFile string) ([]byte, []byte, error) {
+	return loadSignerPEMWithRetryDelay(ctx, caFile, caKeyFile, signerLoadRetryDelay)
+}
+
+func loadSignerPEMWithRetryDelay(ctx context.Context, caFile, caKeyFile string, retryDelay time.Duration) ([]byte, []byte, error) {
+	var lastErr error
+	for i := 0; i < signerLoadMaxRetries; i++ {
+		caData, caKey, err := loadSignerPEM(caFile, caKeyFile)
+		if err == nil {
+			return caData, caKey, nil
+		}
+		lastErr = err
+		if i == signerLoadMaxRetries-1 {
+			break
+		}
+		timer := time.NewTimer(retryDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return nil, nil, fmt.Errorf("failed to load matching signer cert/key from %q and %q: %w", caFile, caKeyFile, lastErr)
+}
+
+func loadSignerPEM(caFile, caKeyFile string) ([]byte, []byte, error) {
+	caData, err := os.ReadFile(caFile)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to read CA cert file %q: %w", caFile, err)
+	}
+	caKey, err := os.ReadFile(caKeyFile)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to read CA key file %q: %w", caKeyFile, err)
+	}
+	if _, err := tls.X509KeyPair(caData, caKey); err != nil {
+		return nil, nil, fmt.Errorf("signer cert/key pair mismatch or invalid: %w", err)
+	}
+	return caData, caKey, nil
 }
 
 func eventFilter(csr any) bool {
