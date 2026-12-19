@@ -1,0 +1,11 @@
+# The klusterlet operator with the spiffe registration driver: the default install, plus the
+# klusterlet-spiffe ClusterRole. Apply it with "kubectl apply -k" instead of the parent directory
+# where a Klusterlet uses the spiffe driver; without it, the operator reports
+# SPIFFEAgentRolePolicyApplied=False with reason PermissionsMissing and deploys the agents anyway.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+- ../config
+- cluster_role.yaml
+- cluster_role_binding.yaml

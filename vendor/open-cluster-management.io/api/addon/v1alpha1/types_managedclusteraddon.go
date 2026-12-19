@@ -163,10 +163,10 @@ type ManagedClusterAddOnStatus struct {
 
 	// kubeClientDriver specifies the authentication driver used by the ManagedClusterAddOn
 	// for kubeClient registration when the signer name is `kubernetes.io/kube-apiserver-client`.
-	// Supported values are `csr` and `token`.
+	// Supported values are `csr`, `token` and `spiffe`.
 	// The field is set by the agent to declare which authentication driver it is using.
 	// +optional
-	// +kubebuilder:validation:Enum=csr;token
+	// +kubebuilder:validation:Enum=csr;token;spiffe
 	KubeClientDriver string `json:"kubeClientDriver,omitempty"`
 }
 
@@ -253,6 +253,12 @@ const (
 	// DisableAddonAutomaticInstallationAnnotationKey is the annotation key for disabling the functionality of
 	// installing addon automatically. it should be set on ManagedClusterAddon resource only.
 	DisableAddonAutomaticInstallationAnnotationKey = "addon.open-cluster-management.io/disable-automatic-installation"
+
+	// SPIFFESupportedAnnotationKey on a ManagedClusterAddOn or an AddOnTemplate, with the value
+	// "true", says that the add-on's agent is built for the spiffe registration driver: it gets its
+	// own SVID and reads the <addon>-spiffe ConfigMap instead of a hub kubeconfig. On a spiffe
+	// cluster the registration agent configures only add-ons that carry it.
+	SPIFFESupportedAnnotationKey = "addon.open-cluster-management.io/spiffe-supported"
 
 	// AddonNamespaceLabelKey is the label key to set namespace of ManagedClusterAddon.
 	AddonNamespaceLabelKey = "open-cluster-management.io/addon-namespace"
@@ -367,6 +373,12 @@ const (
 	// ManagedClusterAddOnRegistrationApplied is a condition type representing whether the registration of
 	// the addon agent is configured.
 	ManagedClusterAddOnRegistrationApplied = "RegistrationApplied"
+
+	// ManagedClusterAddOnConditionSPIFFEConfigApplied is set by the registration agent of a spiffe
+	// cluster: True once it has written the add-on's <addon>-spiffe ConfigMap, False with reason
+	// AddOnNotSPIFFEReady when the add-on hasn't declared SPIFFE support, or CustomSignerNotSupported
+	// for a customSigner registration.
+	ManagedClusterAddOnConditionSPIFFEConfigApplied = "SPIFFEConfigApplied"
 )
 
 // the reasons of condition ManagedClusterAddOnConditionAvailable
@@ -468,6 +480,20 @@ const (
 	// ProgressingReasonConfigurationUnsupported is the reason of condition Progressing indicating the addon configuration
 	// is not supported.
 	ProgressingReasonConfigurationUnsupported = "ConfigurationUnsupported"
+)
+
+// the reasons of condition ManagedClusterAddOnConditionSPIFFEConfigApplied
+const (
+	// SPIFFEConfigAppliedReasonApplied is the reason when the <addon>-spiffe ConfigMap is written.
+	SPIFFEConfigAppliedReasonApplied = "SPIFFEConfigApplied"
+	// SPIFFEConfigAppliedReasonAddOnNotSPIFFEReady is the reason when the ManagedClusterAddOn lacks the
+	// SPIFFESupportedAnnotationKey annotation. Nothing is written for the add-on.
+	SPIFFEConfigAppliedReasonAddOnNotSPIFFEReady = "AddOnNotSPIFFEReady"
+	// SPIFFEConfigAppliedReasonCustomSignerNotSupported is the reason for a customSigner registration:
+	// the hub signs no certificates with the spiffe driver.
+	SPIFFEConfigAppliedReasonCustomSignerNotSupported = "CustomSignerNotSupported"
+	// SPIFFEConfigAppliedReasonConfigFailed is the reason when the ConfigMap could not be written.
+	SPIFFEConfigAppliedReasonConfigFailed = "SPIFFEConfigFailed"
 )
 
 // the reasons of condition ManagedClusterAddOnRegistrationApplied
