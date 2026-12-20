@@ -107,3 +107,42 @@ func TestScoreClusterWithAddOn(t *testing.T) {
 		})
 	}
 }
+
+func TestRequeueAfterAddOnScoreExpires(t *testing.T) {
+	clock := testingclock.NewFakeClock(fakeTime)
+	previousClock := AddOnClock
+	AddOnClock = clock
+	t.Cleanup(func() { AddOnClock = previousClock })
+
+	placement := testinghelpers.NewPlacement("test", "test").WithScoreCoordinateAddOn("test", "score1", 1).Build()
+	clusters := []*clusterapiv1.ManagedCluster{
+		testinghelpers.NewManagedCluster("cluster1").Build(),
+		testinghelpers.NewManagedCluster("cluster2").Build(),
+		testinghelpers.NewManagedCluster("cluster3").Build(),
+		testinghelpers.NewManagedCluster("cluster4").Build(),
+	}
+	first := fakeTime.Add(time.Minute)
+	second := fakeTime.Add(2 * time.Minute)
+	addon := NewAddOnPrioritizerBuilder(testinghelpers.NewFakePluginHandle(t, nil,
+		testinghelpers.NewAddOnPlacementScore("cluster1", "test").WithScore("score1", 30).WithValidUntil(second).Build(),
+		testinghelpers.NewAddOnPlacementScore("cluster2", "test").WithScore("score1", 40).WithValidUntil(first).Build(),
+		testinghelpers.NewAddOnPlacementScore("cluster3", "test").WithScore("other", 50).WithValidUntil(fakeTime.Add(time.Second)).Build(),
+		testinghelpers.NewAddOnPlacementScore("cluster4", "test").WithScore("score1", 60).Build(),
+	)).WithResourceName("test").WithScoreName("score1").Build()
+
+	for _, tc := range []struct {
+		now  time.Time
+		want *time.Time
+	}{
+		{fakeTime, &first},
+		{first.Add(time.Second), &second},
+		{second.Add(time.Second), nil},
+	} {
+		clock.SetTime(tc.now)
+		addon.Score(t.Context(), placement, clusters)
+		result, _ := addon.RequeueAfter(t.Context(), placement)
+		if got := result.RequeueTime; (got == nil) != (tc.want == nil) || (got != nil && !got.Equal(*tc.want)) {
+			t.Errorf("at %v, got requeue time %v, want %v", tc.now, result.RequeueTime, tc.want)
+		}
+	}
+}
