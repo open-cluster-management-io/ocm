@@ -40,6 +40,26 @@ func TestGetAwsAccountIdAndClusterName(t *testing.T) {
 			expectErr:  true,
 		},
 		{
+			name:       "empty partition",
+			clusterArn: "arn::eks:us-west-2:123456789012:cluster/hub-cluster",
+			expectErr:  true,
+		},
+		{
+			name:       "empty region",
+			clusterArn: "arn:aws:eks::123456789012:cluster/hub-cluster",
+			expectErr:  true,
+		},
+		{
+			name:       "empty partition and region",
+			clusterArn: "arn::eks::123456789012:cluster/hub-cluster",
+			expectErr:  true,
+		},
+		{
+			name:       "cluster name with slash",
+			clusterArn: "arn:aws:eks:us-west-2:123456789012:cluster/a/b",
+			expectErr:  true,
+		},
+		{
 			name:       "empty account id",
 			clusterArn: "arn:aws:eks:us-west-2::cluster/hub-cluster",
 			expectErr:  true,

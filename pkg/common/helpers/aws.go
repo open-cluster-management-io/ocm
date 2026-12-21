@@ -23,14 +23,20 @@ func GetAwsAccountIdAndClusterName(clusterArn string) (string, string, error) {
 	if err != nil {
 		return "", "", fmt.Errorf("invalid EKS cluster ARN %q: %w", clusterArn, err)
 	}
+	if parsedArn.Partition == "" {
+		return "", "", fmt.Errorf("invalid EKS cluster ARN %q: partition is empty", clusterArn)
+	}
 	if parsedArn.Service != "eks" {
 		return "", "", fmt.Errorf("invalid EKS cluster ARN %q: service is %q, expected \"eks\"", clusterArn, parsedArn.Service)
+	}
+	if parsedArn.Region == "" {
+		return "", "", fmt.Errorf("invalid EKS cluster ARN %q: region is empty", clusterArn)
 	}
 	if parsedArn.AccountID == "" {
 		return "", "", fmt.Errorf("invalid EKS cluster ARN %q: account id is empty", clusterArn)
 	}
 	resourceType, clusterName, found := strings.Cut(parsedArn.Resource, "/")
-	if !found || resourceType != "cluster" || clusterName == "" {
+	if !found || resourceType != "cluster" || clusterName == "" || strings.Contains(clusterName, "/") {
 		return "", "", fmt.Errorf("invalid EKS cluster ARN %q: resource must be cluster/<name>", clusterArn)
 	}
 	return parsedArn.AccountID, clusterName, nil
