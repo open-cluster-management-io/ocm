@@ -70,7 +70,12 @@ func (c *AWSIRSADriver) Process(
 }
 
 func (c *AWSIRSADriver) BuildKubeConfigFromTemplate(kubeConfig *clientcmdapi.Config) *clientcmdapi.Config {
-	hubClusterAccountId, hubClusterName := helpers.GetAwsAccountIdAndClusterName(c.hubClusterArn)
+	hubClusterAccountId, hubClusterName, err := helpers.GetAwsAccountIdAndClusterName(c.hubClusterArn)
+	if err != nil {
+		// Validate rejects this at startup; without a cluster name there is no usable get-token command.
+		klog.ErrorS(err, "Failed to build the hub kubeconfig for aws-irsa")
+		return nil
+	}
 	awsRegion := helpers.GetAwsRegion(c.hubClusterArn)
 	awsPartition := helpers.GetAwsPartition(c.hubClusterArn)
 	kubeConfig.AuthInfos = map[string]*clientcmdapi.AuthInfo{register.DefaultKubeConfigAuth: {

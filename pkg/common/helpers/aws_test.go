@@ -10,6 +10,7 @@ func TestGetAwsAccountIdAndClusterName(t *testing.T) {
 		clusterArn        string
 		expectedAccountId string
 		expectedCluster   string
+		expectErr         bool
 	}{
 		{
 			name:              "valid arn",
@@ -24,22 +25,57 @@ func TestGetAwsAccountIdAndClusterName(t *testing.T) {
 			expectedCluster:   "hub-cluster",
 		},
 		{
-			name:              "empty arn returns empty values instead of panicking",
-			clusterArn:        "",
-			expectedAccountId: "",
-			expectedCluster:   "",
+			name:       "empty arn",
+			clusterArn: "",
+			expectErr:  true,
 		},
 		{
-			name:              "malformed arn returns empty values instead of panicking",
-			clusterArn:        "not-an-arn",
-			expectedAccountId: "",
-			expectedCluster:   "",
+			name:       "malformed arn",
+			clusterArn: "not-an-arn",
+			expectErr:  true,
+		},
+		{
+			name:       "non-eks service",
+			clusterArn: "arn:aws:iam::123456789012:cluster/hub-cluster",
+			expectErr:  true,
+		},
+		{
+			name:       "empty account id",
+			clusterArn: "arn:aws:eks:us-west-2::cluster/hub-cluster",
+			expectErr:  true,
+		},
+		{
+			name:       "resource without cluster name",
+			clusterArn: "arn:aws:eks:us-west-2:123456789012:cluster",
+			expectErr:  true,
+		},
+		{
+			name:       "resource with empty cluster name",
+			clusterArn: "arn:aws:eks:us-west-2:123456789012:cluster/",
+			expectErr:  true,
+		},
+		{
+			name:       "non-cluster resource",
+			clusterArn: "arn:aws:eks:us-west-2:123456789012:nodegroup/hub-cluster/ng/abc",
+			expectErr:  true,
 		},
 	}
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			awsAccountId, clusterName := GetAwsAccountIdAndClusterName(c.clusterArn)
+			awsAccountId, clusterName, err := GetAwsAccountIdAndClusterName(c.clusterArn)
+			if c.expectErr {
+				if err == nil {
+					t.Fatalf("expected an error, got accountId %q and clusterName %q", awsAccountId, clusterName)
+				}
+				if awsAccountId != "" || clusterName != "" {
+					t.Errorf("expected empty values on error, got accountId %q and clusterName %q", awsAccountId, clusterName)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
 			if awsAccountId != c.expectedAccountId {
 				t.Errorf("expected accountId %q, but got %q", c.expectedAccountId, awsAccountId)
 			}

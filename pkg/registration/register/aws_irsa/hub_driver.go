@@ -91,7 +91,10 @@ func (c *AWSIRSAHubDriver) Cleanup(ctx context.Context, managedCluster *clusterv
 	}
 
 	eksClient := eks.NewFromConfig(c.cfg)
-	_, hubClusterName := commonhelpers.GetAwsAccountIdAndClusterName(c.hubClusterArn)
+	_, hubClusterName, err := commonhelpers.GetAwsAccountIdAndClusterName(c.hubClusterArn)
+	if err != nil {
+		return fmt.Errorf("failed to clean up access entry for ManagedCluster %s: %w", managedCluster.Name, err)
+	}
 	err = deleteAccessEntry(ctx, eksClient, roleArn, hubClusterName)
 	if err != nil {
 		return err
@@ -148,10 +151,6 @@ func createIAMRoleAndPolicy(ctx context.Context, hubClusterArn string, managedCl
 	logger := klog.FromContext(ctx)
 	var managedClusterIamRoleSuffix string
 	var createRoleOutput *iam.CreateRoleOutput
-	var hubClusterName string
-	var managedClusterName string
-	var hubAccountId string
-	var managedClusterAccountId string
 
 	// Create an IAM client
 	iamClient := iam.NewFromConfig(cfg)
@@ -160,8 +159,15 @@ func createIAMRoleAndPolicy(ctx context.Context, hubClusterArn string, managedCl
 		managedCluster.Annotations[operatorv1.ClusterAnnotationsKeyPrefix+"/"+ManagedClusterIAMRoleSuffix]
 	managedClusterArn, isManagedClusterArnPresent := managedCluster.Annotations[operatorv1.ClusterAnnotationsKeyPrefix+"/"+ManagedClusterArn]
 
-	hubAccountId, hubClusterName = commonhelpers.GetAwsAccountIdAndClusterName(hubClusterArn)
-	managedClusterAccountId, managedClusterName = commonhelpers.GetAwsAccountIdAndClusterName(managedClusterArn)
+	hubAccountId, hubClusterName, err := commonhelpers.GetAwsAccountIdAndClusterName(hubClusterArn)
+	if err != nil {
+		return "", "", fmt.Errorf("hub cluster ARN: %w", err)
+	}
+	managedClusterAccountId, managedClusterName, err := commonhelpers.GetAwsAccountIdAndClusterName(managedClusterArn)
+	if err != nil {
+		return "", "", fmt.Errorf("annotation %s/%s on ManagedCluster %s: %w",
+			operatorv1.ClusterAnnotationsKeyPrefix, ManagedClusterArn, managedCluster.Name, err)
+	}
 
 	roleName, roleArn, err := getRoleNameAndArn(ctx, managedCluster, cfg, hubClusterArn)
 	if err != nil {
@@ -226,8 +232,15 @@ func validateIAMRoleSuffix(hubClusterArn string, managedCluster *clusterv1.Manag
 	managedClusterIamRoleSuffix := managedCluster.Annotations[operatorv1.ClusterAnnotationsKeyPrefix+"/"+ManagedClusterIAMRoleSuffix]
 	managedClusterArn := managedCluster.Annotations[operatorv1.ClusterAnnotationsKeyPrefix+"/"+ManagedClusterArn]
 
-	hubAccountId, hubClusterName := commonhelpers.GetAwsAccountIdAndClusterName(hubClusterArn)
-	managedClusterAccountId, managedClusterName := commonhelpers.GetAwsAccountIdAndClusterName(managedClusterArn)
+	hubAccountId, hubClusterName, err := commonhelpers.GetAwsAccountIdAndClusterName(hubClusterArn)
+	if err != nil {
+		return fmt.Errorf("hub cluster ARN: %w", err)
+	}
+	managedClusterAccountId, managedClusterName, err := commonhelpers.GetAwsAccountIdAndClusterName(managedClusterArn)
+	if err != nil {
+		return fmt.Errorf("annotation %s/%s on ManagedCluster %s: %w",
+			operatorv1.ClusterAnnotationsKeyPrefix, ManagedClusterArn, managedCluster.Name, err)
+	}
 
 	hash := commonhelpers.Md5HashSuffix(hubAccountId, hubClusterName, managedClusterAccountId, managedClusterName)
 	if hash != managedClusterIamRoleSuffix {
@@ -250,7 +263,10 @@ func verifyAccessEntry(ctx context.Context, eksClient *eks.Client, hubClusterArn
 		return err
 	}
 
-	hubAccountId, hubClusterName := commonhelpers.GetAwsAccountIdAndClusterName(hubClusterArn)
+	hubAccountId, hubClusterName, err := commonhelpers.GetAwsAccountIdAndClusterName(hubClusterArn)
+	if err != nil {
+		return fmt.Errorf("hub cluster ARN: %w", err)
+	}
 	roleName := fmt.Sprintf("ocm-hub-%s", managedCluster.Annotations[operatorv1.ClusterAnnotationsKeyPrefix+"/"+ManagedClusterIAMRoleSuffix])
 	roleArn := commonhelpers.BuildIamRoleArn(commonhelpers.GetAwsPartition(hubClusterArn), hubAccountId, roleName)
 	expectedUsername := managedCluster.Name
@@ -475,7 +491,10 @@ func getRoleNameAndArn(ctx context.Context, managedCluster *clusterv1.ManagedClu
 	awsAccountId := creds.AccountID
 	// Container credentials (e.g. EKS Pod Identity) only carry the account ID if the endpoint returns it.
 	if awsAccountId == "" {
-		awsAccountId, _ = commonhelpers.GetAwsAccountIdAndClusterName(hubClusterArn)
+		awsAccountId, _, err = commonhelpers.GetAwsAccountIdAndClusterName(hubClusterArn)
+		if err != nil {
+			return "", "", fmt.Errorf("failed to derive the hub account id: %w", err)
+		}
 	}
 	roleArn := commonhelpers.BuildIamRoleArn(commonhelpers.GetAwsPartition(hubClusterArn), awsAccountId, roleName)
 	return roleName, roleArn, err

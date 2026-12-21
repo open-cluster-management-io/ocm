@@ -3,6 +3,7 @@ package helpers
 import (
 	"crypto/md5" // #nosec G501
 	"encoding/hex"
+	"fmt"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws/arn"
@@ -12,22 +13,27 @@ import (
 // cluster ARN carries no parsable partition.
 const DefaultAwsPartition = "aws"
 
-// GetAwsAccountIdAndClusterName Parses aws accountId and cluster-name from clusterArn
+// GetAwsAccountIdAndClusterName parses the aws accountId and cluster-name from an EKS clusterArn
 // e.g. if clusterArn is arn:aws:eks:us-west-2:123456789012:cluster/hub-cluster1
 // accountId is 123456789012 and clusterName is hub-cluster1.
-// When clusterArn does not parse, empty strings are returned instead of panicking so a
-// malformed ARN cannot crash the controller.
-func GetAwsAccountIdAndClusterName(clusterArn string) (string, string) {
+// An error is returned when clusterArn is not an EKS cluster ARN, so callers never act on
+// empty identifiers derived from malformed input.
+func GetAwsAccountIdAndClusterName(clusterArn string) (string, string, error) {
 	parsedArn, err := arn.Parse(clusterArn)
 	if err != nil {
-		return "", ""
+		return "", "", fmt.Errorf("invalid EKS cluster ARN %q: %w", clusterArn, err)
 	}
-	// the resource section looks like "cluster/hub-cluster1"; the cluster name follows the first "/"
-	clusterName := ""
-	if parts := strings.SplitN(parsedArn.Resource, "/", 2); len(parts) == 2 {
-		clusterName = parts[1]
+	if parsedArn.Service != "eks" {
+		return "", "", fmt.Errorf("invalid EKS cluster ARN %q: service is %q, expected \"eks\"", clusterArn, parsedArn.Service)
 	}
-	return parsedArn.AccountID, clusterName
+	if parsedArn.AccountID == "" {
+		return "", "", fmt.Errorf("invalid EKS cluster ARN %q: account id is empty", clusterArn)
+	}
+	resourceType, clusterName, found := strings.Cut(parsedArn.Resource, "/")
+	if !found || resourceType != "cluster" || clusterName == "" {
+		return "", "", fmt.Errorf("invalid EKS cluster ARN %q: resource must be cluster/<name>", clusterArn)
+	}
+	return parsedArn.AccountID, clusterName, nil
 }
 
 // GetAwsRegion Parses aws region from clusterArn
