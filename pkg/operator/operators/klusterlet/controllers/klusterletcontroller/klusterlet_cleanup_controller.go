@@ -172,6 +172,9 @@ func (n *klusterletCleanupController) sync(ctx context.Context, controllerContex
 		// resources on managed clusters, but just clean the resources on the hosting cluster and finish the cleanup
 		if cleanupManagedClusterResources {
 			reconcilers = append(reconcilers,
+				// The spiffe agent role policy goes with the Klusterlet. It is owned by the Klusterlet
+				// as well, so the garbage collector removes it if this doesn't.
+				&spiffeAgentRolePolicyReconcile{managedClusterClients: managedClusterClients},
 				&crdReconcile{
 					managedClusterClients: managedClusterClients,
 					recorder:              controllerContext.Recorder(),

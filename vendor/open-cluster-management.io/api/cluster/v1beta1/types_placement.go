@@ -297,7 +297,7 @@ type ScoreCoordinate struct {
 	// 1) Balance: balance the decisions among the clusters.
 	// 2) Steady: ensure the existing decision is stabilized.
 	// 3) ResourceAllocatableCPU & ResourceAllocatableMemory: sort clusters based on the allocatable.
-	// 4) Spread: spread the workload evenly to topologies.
+	// 4) Spread: not implemented yet; the scheduler rejects it. See enhancement 70 (spread policy).
 	// +optional
 	BuiltIn string `json:"builtIn,omitempty"`
 

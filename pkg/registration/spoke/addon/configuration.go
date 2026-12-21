@@ -37,6 +37,26 @@ type registrationConfig struct {
 type addonInstallOption struct {
 	InstallationNamespace             string `json:"installationNamespace"`
 	AgentRunningOutsideManagedCluster bool   `json:"agentRunningOutsideManagedCluster"`
+	// SPIFFESupported is whether the add-on has declared that its agent is built for the spiffe
+	// driver. It is in the hash, so the registration is redone when the declaration appears; it is
+	// omitted when false, so the hashes of other add-ons don't change.
+	SPIFFESupported bool `json:"spiffeSupported,omitempty"`
+	// SPIFFEKubeClients is how many kubeClient registrations the add-on has, with the spiffe
+	// driver, when that is more than one. They would share the add-on's one <addon>-spiffe
+	// ConfigMap, so none of them is served. In the hash, so they are redone when it changes;
+	// omitted when zero.
+	SPIFFEKubeClients int `json:"spiffeKubeClients,omitempty"`
+}
+
+// countKubeClientRegistrations returns how many kubeClient registrations would be served.
+func countKubeClientRegistrations(registrations []addonv1beta1.RegistrationConfig) int {
+	n := 0
+	for _, r := range registrations {
+		if r.Type == addonv1beta1.KubeClient && r.KubeClient != nil {
+			n++
+		}
+	}
+	return n
 }
 
 // getAddOnInstallationNamespace returns addon installation namespace from addon spec.

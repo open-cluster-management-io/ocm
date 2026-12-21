@@ -28,7 +28,7 @@ func (c *WorkClientSetWrapper) WorkV1alpha1() workv1alpha1client.WorkV1alpha1Int
 	return nil
 }
 
-func (c *WorkClientSetWrapper) Discovery() discovery.DiscoveryInterface {
+func (c *WorkClientSetWrapper) Discovery() discovery.DiscoveryInterfaces {
 	return nil
 }
 
