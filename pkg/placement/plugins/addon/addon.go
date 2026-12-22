@@ -92,7 +92,9 @@ func (c *AddOn) Score(ctx context.Context, placement *clusterapiv1beta1.Placemen
 
 		// check score valid time
 		validUntil := addOnScores.Status.ValidUntil
-		if validUntil != nil && AddOnClock.Now().After(validUntil.Time) {
+		// A score is expired once validUntil is reached, so the requeue at
+		// validUntil does not see it as still valid.
+		if validUntil != nil && !AddOnClock.Now().Before(validUntil.Time) {
 			expiredScores = fmt.Sprintf("%s %s/%s", expiredScores, namespace, c.resourceName)
 			continue
 		}

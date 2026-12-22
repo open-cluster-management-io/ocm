@@ -68,6 +68,20 @@ func TestScoreClusterWithAddOn(t *testing.T) {
 			expectedErr:    errors.New("AddOnPlacementScores cluster1/test expired"),
 		},
 		{
+			name:      "addon score expires exactly now",
+			placement: testinghelpers.NewPlacement("test", "test").WithScoreCoordinateAddOn("test", "score1", 1).Build(),
+			clusters: []*clusterapiv1.ManagedCluster{
+				testinghelpers.NewManagedCluster("cluster1").Build(),
+				testinghelpers.NewManagedCluster("cluster2").Build(),
+			},
+			existingAddOnScores: []runtime.Object{
+				testinghelpers.NewAddOnPlacementScore("cluster1", "test").WithScore("score1", 30).WithValidUntil(fakeTime).Build(),
+				testinghelpers.NewAddOnPlacementScore("cluster2", "test").WithScore("score1", 40).Build(),
+			},
+			expectedScores: map[string]int64{"cluster1": 0, "cluster2": 40},
+			expectedErr:    errors.New("AddOnPlacementScores cluster1/test expired"),
+		},
+		{
 			name:      "all the addon scores generated",
 			placement: testinghelpers.NewPlacement("test", "test").WithScoreCoordinateAddOn("test", "score1", 1).Build(),
 			clusters: []*clusterapiv1.ManagedCluster{
