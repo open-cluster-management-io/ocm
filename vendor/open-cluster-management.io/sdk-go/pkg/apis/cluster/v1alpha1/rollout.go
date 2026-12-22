@@ -11,6 +11,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/clock"
 
 	clusterv1alpha1 "open-cluster-management.io/api/cluster/v1alpha1"
@@ -73,6 +74,52 @@ type RolloutResult struct {
 	RecheckAfter *time.Duration
 }
 
+// RenderOutcome is the result of rendering the desired workload for a cluster before it is applied.
+// It is used by GetRolloutClusterWithRenderOutcomes.
+type RenderOutcome int
+
+const (
+	// RenderSucceeded means the desired workload for the cluster was rendered and can be applied.
+	RenderSucceeded RenderOutcome = iota
+	// RenderFailed means the desired workload for the cluster could not be rendered. The cluster
+	// counts as a failure against the rollout budget when the strategy reaches it, without taking
+	// a concurrency slot, and nothing is applied to it.
+	RenderFailed
+	// RenderPending means the desired workload for the cluster cannot be rendered yet, for example
+	// while an input is being resolved. In a progressive strategy, selection in the cluster's stage
+	// pauses when the strategy reaches it, and later stages wait. It does not count as a failure.
+	RenderPending
+)
+
+// renderInputs carries the per-cluster render outcomes of a GetRolloutClusterWithRenderOutcomes
+// call. A nil *renderInputs keeps the behavior of GetRolloutCluster.
+type renderInputs struct {
+	outcomes map[string]RenderOutcome
+	// pauseOnPending stops selection in a stage at a cluster whose render is pending. When it is
+	// false, a pending cluster is skipped and selection continues.
+	pauseOnPending bool
+}
+
+// outcome returns the render outcome of a cluster that the strategy would select for apply.
+func (in *renderInputs) outcome(clusterName string) RenderOutcome {
+	if in == nil {
+		return RenderSucceeded
+	}
+	return in.outcomes[clusterName]
+}
+
+// withoutToApply drops the clusters that would have been newly applied, keeping the ones that
+// already have a workload in progress.
+func withoutToApply(clusters []ClusterRolloutStatus) []ClusterRolloutStatus {
+	var result []ClusterRolloutStatus
+	for _, c := range clusters {
+		if c.Status != ToApply {
+			result = append(result, c)
+		}
+	}
+	return result
+}
+
 // ClusterRolloutStatusFunc defines a function that return the rollout status for a given workload.
 type ClusterRolloutStatusFunc[T any] func(clusterName string, workload T) (ClusterRolloutStatus, error)
 
@@ -100,19 +147,54 @@ func NewRolloutHandler[T any](pdTracker *clusterv1beta1sdk.PlacementDecisionClus
 //
 // Return the actual RolloutStrategy that take effect and a RolloutResult contain list of ClusterToRollout, ClustersTimeout and ClusterRemoved.
 func (r *RolloutHandler[T]) GetRolloutCluster(rolloutStrategy clusterv1alpha1.RolloutStrategy, existingClusterStatus []ClusterRolloutStatus) (*clusterv1alpha1.RolloutStrategy, RolloutResult, error) {
+	return r.getRolloutCluster(rolloutStrategy, existingClusterStatus, nil)
+}
+
+// GetRolloutClusterWithRenderOutcomes is GetRolloutCluster for callers that render the desired
+// workload for each cluster before applying it, and can fail to do so. renderOutcomes maps a
+// cluster name to the outcome of its latest render. A cluster that is not in the map rendered
+// successfully.
+//
+// A render outcome only matters when the strategy would select the cluster for apply, that is,
+// when its status is ToApply or it has no status yet. A cluster whose workload is progressing,
+// soaking, failed or timed out keeps its status, so it is counted once and keeps its concurrency
+// slot even if its next render fails.
+//
+// When the strategy reaches a cluster that would be applied:
+//   - RenderFailed counts as a failure against the stage's failure budget without taking a
+//     concurrency slot, and the cluster is not returned in ClustersToRollout or ClustersTimeOut.
+//   - RenderPending, in Progressive and ProgressivePerGroup, stops selection in that stage. Earlier
+//     candidates are still returned, later stages wait, and the failure budget is not used. With
+//     All, the cluster is skipped and the other clusters are returned.
+//
+// A stage that exceeds its failure budget returns no clusters to apply, only the ones already in
+// progress. Mandatory decision groups have a zero failure budget, and a breach sets
+// MaxFailureBreach and blocks later groups even when there is nothing to apply and no timeout.
+func (r *RolloutHandler[T]) GetRolloutClusterWithRenderOutcomes(
+	rolloutStrategy clusterv1alpha1.RolloutStrategy,
+	existingClusterStatus []ClusterRolloutStatus,
+	renderOutcomes map[string]RenderOutcome,
+) (*clusterv1alpha1.RolloutStrategy, RolloutResult, error) {
+	return r.getRolloutCluster(rolloutStrategy, existingClusterStatus, &renderInputs{
+		outcomes:       renderOutcomes,
+		pauseOnPending: rolloutStrategy.Type != clusterv1alpha1.All,
+	})
+}
+
+func (r *RolloutHandler[T]) getRolloutCluster(rolloutStrategy clusterv1alpha1.RolloutStrategy, existingClusterStatus []ClusterRolloutStatus, render *renderInputs) (*clusterv1alpha1.RolloutStrategy, RolloutResult, error) {
 	switch rolloutStrategy.Type {
 	case clusterv1alpha1.All:
-		return r.getRolloutAllClusters(rolloutStrategy, existingClusterStatus)
+		return r.getRolloutAllClusters(rolloutStrategy, existingClusterStatus, render)
 	case clusterv1alpha1.Progressive:
-		return r.getProgressiveClusters(rolloutStrategy, existingClusterStatus)
+		return r.getProgressiveClusters(rolloutStrategy, existingClusterStatus, render)
 	case clusterv1alpha1.ProgressivePerGroup:
-		return r.getProgressivePerGroupClusters(rolloutStrategy, existingClusterStatus)
+		return r.getProgressivePerGroupClusters(rolloutStrategy, existingClusterStatus, render)
 	default:
 		return nil, RolloutResult{}, fmt.Errorf("incorrect rollout strategy type %v", rolloutStrategy.Type)
 	}
 }
 
-func (r *RolloutHandler[T]) getRolloutAllClusters(rolloutStrategy clusterv1alpha1.RolloutStrategy, existingClusterStatus []ClusterRolloutStatus) (*clusterv1alpha1.RolloutStrategy, RolloutResult, error) {
+func (r *RolloutHandler[T]) getRolloutAllClusters(rolloutStrategy clusterv1alpha1.RolloutStrategy, existingClusterStatus []ClusterRolloutStatus, render *renderInputs) (*clusterv1alpha1.RolloutStrategy, RolloutResult, error) {
 	// Prepare the rollout strategy
 	strategy := clusterv1alpha1.RolloutStrategy{Type: clusterv1alpha1.All}
 	strategy.All = rolloutStrategy.All.DeepCopy()
@@ -131,13 +213,13 @@ func (r *RolloutHandler[T]) getRolloutAllClusters(rolloutStrategy clusterv1alpha
 
 	// Check for removed Clusters
 	currentClusterStatus, removedClusterStatus := r.getRemovedClusters(allClusterGroups, existingClusterStatus)
-	rolloutResult := progressivePerCluster(allClusterGroups, len(allClusters), len(allClusters), time.Duration(0), failureTimeout, currentClusterStatus)
+	rolloutResult := progressivePerCluster(allClusterGroups, len(allClusters), len(allClusters), time.Duration(0), failureTimeout, currentClusterStatus, render)
 	rolloutResult.ClustersRemoved = removedClusterStatus
 
 	return &strategy, rolloutResult, nil
 }
 
-func (r *RolloutHandler[T]) getProgressiveClusters(rolloutStrategy clusterv1alpha1.RolloutStrategy, existingClusterStatus []ClusterRolloutStatus) (*clusterv1alpha1.RolloutStrategy, RolloutResult, error) {
+func (r *RolloutHandler[T]) getProgressiveClusters(rolloutStrategy clusterv1alpha1.RolloutStrategy, existingClusterStatus []ClusterRolloutStatus, render *renderInputs) (*clusterv1alpha1.RolloutStrategy, RolloutResult, error) {
 	// Prepare the rollout strategy
 	strategy := clusterv1alpha1.RolloutStrategy{Type: clusterv1alpha1.Progressive}
 	strategy.Progressive = rolloutStrategy.Progressive.DeepCopy()
@@ -168,10 +250,11 @@ func (r *RolloutHandler[T]) getProgressiveClusters(rolloutStrategy clusterv1alph
 
 	// Perform progressive rollOut for mandatory decision groups first, tolerating no failures
 	if len(clusterGroups) > 0 {
-		rolloutResult := progressivePerGroup(
-			clusterGroups, intstr.FromInt32(0), minSuccessTime, failureTimeout, currentClusterStatus,
+		rolloutResult, paused := progressivePerGroup(
+			clusterGroups, intstr.FromInt32(0), minSuccessTime, failureTimeout, currentClusterStatus, render,
 		)
-		if len(rolloutResult.ClustersToRollout) > 0 || len(rolloutResult.ClustersTimeOut) > 0 {
+		if len(rolloutResult.ClustersToRollout) > 0 || len(rolloutResult.ClustersTimeOut) > 0 ||
+			mandatoryGroupsBlocked(render, rolloutResult, paused) {
 			rolloutResult.ClustersRemoved = removedClusterStatus
 			return &strategy, rolloutResult, nil
 		}
@@ -186,13 +269,13 @@ func (r *RolloutHandler[T]) getProgressiveClusters(rolloutStrategy clusterv1alph
 	}
 
 	// Rollout the remaining clusters
-	rolloutResult := progressivePerCluster(clusterGroups, rolloutSize, maxFailures, minSuccessTime, failureTimeout, currentClusterStatus)
+	rolloutResult := progressivePerCluster(clusterGroups, rolloutSize, maxFailures, minSuccessTime, failureTimeout, currentClusterStatus, render)
 	rolloutResult.ClustersRemoved = removedClusterStatus
 
 	return &strategy, rolloutResult, nil
 }
 
-func (r *RolloutHandler[T]) getProgressivePerGroupClusters(rolloutStrategy clusterv1alpha1.RolloutStrategy, existingClusterStatus []ClusterRolloutStatus) (*clusterv1alpha1.RolloutStrategy, RolloutResult, error) {
+func (r *RolloutHandler[T]) getProgressivePerGroupClusters(rolloutStrategy clusterv1alpha1.RolloutStrategy, existingClusterStatus []ClusterRolloutStatus, render *renderInputs) (*clusterv1alpha1.RolloutStrategy, RolloutResult, error) {
 	// Prepare the rollout strategy
 	strategy := clusterv1alpha1.RolloutStrategy{Type: clusterv1alpha1.ProgressivePerGroup}
 	strategy.ProgressivePerGroup = rolloutStrategy.ProgressivePerGroup.DeepCopy()
@@ -225,9 +308,10 @@ func (r *RolloutHandler[T]) getProgressivePerGroupClusters(rolloutStrategy clust
 
 	// Perform progressive rollout per group for mandatory decision groups first, tolerating no failures
 	if len(clusterGroups) > 0 {
-		rolloutResult := progressivePerGroup(clusterGroups, intstr.FromInt32(0), minSuccessTime, failureTimeout, currentClusterStatus)
+		rolloutResult, paused := progressivePerGroup(clusterGroups, intstr.FromInt32(0), minSuccessTime, failureTimeout, currentClusterStatus, render)
 
-		if len(rolloutResult.ClustersToRollout) > 0 || len(rolloutResult.ClustersTimeOut) > 0 {
+		if len(rolloutResult.ClustersToRollout) > 0 || len(rolloutResult.ClustersTimeOut) > 0 ||
+			mandatoryGroupsBlocked(render, rolloutResult, paused) {
 			rolloutResult.ClustersRemoved = removedClusterStatus
 			return &strategy, rolloutResult, nil
 		}
@@ -237,10 +321,17 @@ func (r *RolloutHandler[T]) getProgressivePerGroupClusters(rolloutStrategy clust
 	restClusterGroups := r.pdTracker.ExistingClusterGroupsBesides(groupKeys...)
 
 	// Perform progressive rollout per group for the remaining decision groups
-	rolloutResult := progressivePerGroup(restClusterGroups, maxFailures, minSuccessTime, failureTimeout, currentClusterStatus)
+	rolloutResult, _ := progressivePerGroup(restClusterGroups, maxFailures, minSuccessTime, failureTimeout, currentClusterStatus, render)
 	rolloutResult.ClustersRemoved = removedClusterStatus
 
 	return &strategy, rolloutResult, nil
+}
+
+// mandatoryGroupsBlocked reports whether the mandatory decision groups hold back the other groups
+// for a GetRolloutClusterWithRenderOutcomes call, even with nothing to apply and no timeout: when
+// their zero failure budget is exceeded, or when selection paused on a pending render.
+func mandatoryGroupsBlocked(render *renderInputs, mandatoryResult RolloutResult, paused bool) bool {
+	return render != nil && (mandatoryResult.MaxFailureBreach || paused)
 }
 
 func (r *RolloutHandler[T]) getRemovedClusters(clusterGroupsMap clusterv1beta1sdk.ClusterGroupsMap, existingClusterStatus []ClusterRolloutStatus) ([]ClusterRolloutStatus, []ClusterRolloutStatus) {
@@ -267,6 +358,9 @@ func (r *RolloutHandler[T]) getRemovedClusters(clusterGroupsMap clusterv1beta1sd
 // progressivePerCluster parses the rollout status for the given clusters and returns the rollout
 // result. It sorts the clusters alphabetically in order to determine the rollout groupings and the
 // rollout group size is determined by the MaxConcurrency setting.
+//
+// With render inputs, a cluster that would be applied is charged as a failure if its render failed,
+// and selection pauses at a cluster whose render is pending.
 func progressivePerCluster(
 	clusterGroupsMap clusterv1beta1sdk.ClusterGroupsMap,
 	rolloutSize int,
@@ -274,11 +368,27 @@ func progressivePerCluster(
 	minSuccessTime time.Duration,
 	timeout time.Duration,
 	existingClusterStatus []ClusterRolloutStatus,
+	render *renderInputs,
 ) RolloutResult {
 	var rolloutClusters, timeoutClusters []ClusterRolloutStatus
 	existingClusters := make(map[string]bool)
 	failureCount := 0
 	failureBreach := false
+	paused := false
+
+	// breachResult is returned once the failure budget is exceeded. With render inputs, it drops
+	// the clusters that would have been newly applied in this stage.
+	breachResult := func() RolloutResult {
+		if render != nil {
+			rolloutClusters = withoutToApply(rolloutClusters)
+		}
+		return RolloutResult{
+			ClustersToRollout: rolloutClusters,
+			ClustersTimeOut:   timeoutClusters,
+			MaxFailureBreach:  true,
+			RecheckAfter:      minRecheckAfter(rolloutClusters),
+		}
+	}
 
 	// Sort existing cluster status for consistency in case ToApply was determined by the workload applier
 	sort.Slice(existingClusterStatus, func(i, j int) bool {
@@ -293,8 +403,23 @@ func progressivePerCluster(
 
 		existingClusters[status.ClusterName] = true
 
-		// If there was a breach of MaxFailures, only handle clusters that have already had workload applied
-		if !failureBreach || failureBreach && status.Status != ToApply {
+		// A cluster that would be applied is charged for a failed render, and stops selection while
+		// its render is pending.
+		if status.Status == ToApply && !failureBreach && !paused {
+			switch render.outcome(status.ClusterName) {
+			case RenderFailed:
+				failureCount++
+				failureBreach = failureCount > maxFailures
+				continue
+			case RenderPending:
+				paused = render.pauseOnPending
+				continue
+			}
+		}
+
+		// If there was a breach of MaxFailures or selection paused, only handle clusters that have
+		// already had workload applied
+		if (!failureBreach && !paused) || status.Status != ToApply {
 			// For progress per cluster, the length of existing `rolloutClusters` will be compared with the
 			// target rollout size to determine whether to return or not first.
 			// The timeoutClusters, as well as failed clusters will be counted into failureCount, the next rollout
@@ -311,10 +436,12 @@ func progressivePerCluster(
 
 		// Return if the list of existing rollout clusters has reached the target rollout size
 		if len(rolloutClusters) >= rolloutSize {
+			if failureBreach {
+				return breachResult()
+			}
 			return RolloutResult{
 				ClustersToRollout: rolloutClusters,
 				ClustersTimeOut:   timeoutClusters,
-				MaxFailureBreach:  failureBreach,
 				RecheckAfter:      minRecheckAfter(rolloutClusters),
 			}
 		}
@@ -322,10 +449,14 @@ func progressivePerCluster(
 
 	// Return if the existing rollout clusters maxFailures is breached.
 	if failureBreach {
+		return breachResult()
+	}
+
+	// Return without selecting new clusters if selection paused on a pending render.
+	if paused {
 		return RolloutResult{
 			ClustersToRollout: rolloutClusters,
 			ClustersTimeOut:   timeoutClusters,
-			MaxFailureBreach:  failureBreach,
 			RecheckAfter:      minRecheckAfter(rolloutClusters),
 		}
 	}
@@ -339,6 +470,24 @@ func progressivePerCluster(
 	// Amend clusters to the rollout up to the rollout size
 	for _, cluster := range clusters {
 		if existingClusters[cluster] {
+			continue
+		}
+
+		switch render.outcome(cluster) {
+		case RenderFailed:
+			failureCount++
+			if failureCount > maxFailures {
+				return breachResult()
+			}
+			continue
+		case RenderPending:
+			if render.pauseOnPending {
+				return RolloutResult{
+					ClustersToRollout: rolloutClusters,
+					ClustersTimeOut:   timeoutClusters,
+					RecheckAfter:      minRecheckAfter(rolloutClusters),
+				}
+			}
 			continue
 		}
 
@@ -373,7 +522,8 @@ func progressivePerGroup(
 	minSuccessTime time.Duration,
 	timeout time.Duration,
 	existingClusterStatus []ClusterRolloutStatus,
-) RolloutResult {
+	render *renderInputs,
+) (RolloutResult, bool) {
 	var rolloutClusters, timeoutClusters []ClusterRolloutStatus
 	existingClusters := make(map[string]RolloutStatus)
 
@@ -392,11 +542,24 @@ func progressivePerGroup(
 		}
 	}
 
-	totalFailureCount := 0
+	// Existing clusters that still hold their group: they are progressing, soaking, or need to be
+	// applied again. Failed clusters within the timeout are retried but don't hold the group.
+	activeClusters := sets.New[string]()
+	for _, c := range rolloutClusters {
+		if c.Status != Failed {
+			activeClusters.Insert(c.ClusterName)
+		}
+	}
+
 	failureBreach := false
 	clusterGroupKeys := clusterGroupsMap.GetOrderedGroupKeys()
 	for _, key := range clusterGroupKeys {
 		groupFailureCount := 0
+		groupActive := false
+		// Failed renders count against the group's budget. They are not in rolloutClusters, so
+		// they never hold the group.
+		groupRenderFailures := 0
+		paused := false
 		if subclusters, ok := clusterGroupsMap[key]; ok {
 			// Calculate the max failure threshold for the group--the returned error was checked
 			// previously, so it's ignored here
@@ -410,9 +573,28 @@ func progressivePerGroup(
 					if status == TimeOut || status == Failed {
 						groupFailureCount++
 
-						failureBreach = groupFailureCount > maxGroupFailures
+						failureBreach = groupFailureCount+groupRenderFailures > maxGroupFailures
 					}
 
+					if activeClusters.Has(cluster) {
+						groupActive = true
+					}
+
+					continue
+				}
+
+				// A cluster that would be applied is charged for a failed render, and stops
+				// selection in the group while its render is pending.
+				if paused {
+					continue
+				}
+				switch render.outcome(cluster) {
+				case RenderFailed:
+					groupRenderFailures++
+					failureBreach = groupFailureCount+groupRenderFailures > maxGroupFailures
+					continue
+				case RenderPending:
+					paused = render.pauseOnPending
 					continue
 				}
 
@@ -422,19 +604,22 @@ func progressivePerGroup(
 					GroupKey:    key,
 				}
 				rolloutClusters = append(rolloutClusters, status)
+				groupActive = true
 			}
 
-			totalFailureCount += groupFailureCount
-
-			// As it is perGroup, return if there are clusters to rollOut that aren't
-			// Failed/Timeout, or there was a breach of the MaxFailure configuration
-			if len(rolloutClusters)-totalFailureCount > 0 || failureBreach {
+			// As it is perGroup, return if this group still has clusters to roll out that aren't
+			// Failed/Timeout, or there was a breach of the MaxFailure configuration, or selection
+			// paused on a pending render
+			if groupActive || failureBreach || paused {
+				if failureBreach && render != nil {
+					rolloutClusters = withoutToApply(rolloutClusters)
+				}
 				return RolloutResult{
 					ClustersToRollout: rolloutClusters,
 					ClustersTimeOut:   timeoutClusters,
 					MaxFailureBreach:  failureBreach,
 					RecheckAfter:      minRecheckAfter(rolloutClusters),
-				}
+				}, paused && !failureBreach
 			}
 		}
 	}
@@ -444,7 +629,7 @@ func progressivePerGroup(
 		ClustersTimeOut:   timeoutClusters,
 		MaxFailureBreach:  failureBreach,
 		RecheckAfter:      minRecheckAfter(rolloutClusters),
-	}
+	}, false
 }
 
 // determineRolloutStatus checks whether a cluster should continue its rollout based on its current

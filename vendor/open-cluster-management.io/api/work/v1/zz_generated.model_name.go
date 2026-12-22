@@ -42,6 +42,11 @@ func (in DeleteOption) OpenAPIModelName() string {
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ExpectedOwner) OpenAPIModelName() string {
+	return "io.open-cluster-management.api.work.v1.ExpectedOwner"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
 func (in FeedbackRule) OpenAPIModelName() string {
 	return "io.open-cluster-management.api.work.v1.FeedbackRule"
 }
