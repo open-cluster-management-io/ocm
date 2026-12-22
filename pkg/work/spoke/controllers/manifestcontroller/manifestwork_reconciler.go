@@ -39,6 +39,13 @@ type applyResult struct {
 	// strategy is the resolved update strategy for this manifest, used to classify the apply-log
 	// rollup counts (read-only manifests apply nothing and are counted separately).
 	strategy workapiv1.UpdateStrategyType
+	// expectedOwner is set when the manifest declares an expectedOwner and the
+	// ManifestWorkExpectedOwner feature gate is enabled.
+	expectedOwner *workapiv1.ExpectedOwner
+	// expectedOwnerInvalid is set when the expectedOwner of the manifest can't be resolved, because an
+	// expectedOwner config of the Work is invalid or two configs for the manifest disagree, so the
+	// owner is unknown.
+	expectedOwnerInvalid bool
 }
 
 // resourceApplyOrder defines the priority rank for applying resources by kind.
@@ -140,6 +147,13 @@ func (m *manifestworkReconciler) reconcile(
 		emitApplyRollup(ctx, wm, flowSpokeApply, len(manifestWork.Spec.Workload.Manifests), nil)
 	}
 
+	// UIDs this Work already tracks, used to adopt an unannotated Namespace at most once. Each attempt
+	// below adds the objects it found or made owned, so a retry doesn't adopt the same UID again.
+	trackedUIDs := make(map[workapiv1.ResourceIdentifier]types.UID, len(appliedManifestWork.Status.AppliedResources))
+	for _, resource := range appliedManifestWork.Status.AppliedResources {
+		trackedUIDs[resource.ResourceIdentifier] = types.UID(resource.UID)
+	}
+
 	var errs []error
 	// Apply resources on spoke cluster.
 	resourceResults := make([]applyResult, len(manifestWork.Spec.Workload.Manifests))
@@ -149,7 +163,7 @@ func (m *manifestworkReconciler) reconcile(
 	// plus the work-level line at the end of a successful apply.
 	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		resourceResults = m.applyManifests(
-			ctx, manifestWork.Spec.Workload.Manifests, manifestWork.Spec, manifestWork.Status, controllerContext.Recorder(), *owner, wm, logApply, emitRollup, resourceResults)
+			ctx, manifestWork.Spec.Workload.Manifests, manifestWork.Spec, manifestWork.Status, controllerContext.Recorder(), *owner, wm, logApply, emitRollup, trackedUIDs, resourceResults)
 
 		for _, result := range resourceResults {
 			if apierrors.IsConflict(result.Error) {
@@ -296,6 +310,7 @@ func (m *manifestworkReconciler) applyManifests(
 	wm workMeta,
 	logApply bool,
 	firstApply bool,
+	trackedUIDs map[workapiv1.ResourceIdentifier]types.UID,
 	existingResults []applyResult) []applyResult {
 
 	ordered := m.parseAndSortManifests(manifests)
@@ -311,7 +326,13 @@ func (m *manifestworkReconciler) applyManifests(
 				workmetrics.ResourceApplyTotal.WithLabelValues(outcomeFailed).Inc()
 			}
 		} else {
-			existingResults[om.specIndex] = m.applyOneManifest(ctx, om, workSpec, workStatus, recorder, owner, wm, logApply, firstApply)
+			result := m.applyOneManifest(ctx, om, workSpec, workStatus, recorder, owner, wm, logApply, firstApply, trackedUIDs)
+			// A retry in this pass can fail before it reads the object. Keep the object that an
+			// earlier attempt checked, so its UID is still tracked for cleanup.
+			if result.expectedOwner != nil && result.Error != nil && result.Result == nil {
+				result.Result = existingResults[om.specIndex].Result
+			}
+			existingResults[om.specIndex] = result
 		}
 	}
 
@@ -327,9 +348,25 @@ func (m *manifestworkReconciler) applyOneManifest(
 	owner metav1.OwnerReference,
 	wm workMeta,
 	logApply bool,
-	firstApply bool) applyResult {
+	firstApply bool,
+	trackedUIDs map[workapiv1.ResourceIdentifier]types.UID) applyResult {
 	logger := klog.FromContext(ctx)
 	result := applyResult{resourceMeta: om.resourceMeta}
+
+	// Resolve the expected owner first: the AppliedManifestWork reconciler uses it to decide which
+	// UID to track, even when this manifest is not applied in this pass.
+	if features.SpokeMutableFeatureGate.Enabled(ocmfeature.ManifestWorkExpectedOwner) {
+		expectedOwner, err := helper.FindExpectedOwner(om.resourceMeta, workSpec.ManifestConfigs)
+		if err != nil {
+			result.Error = err
+			result.expectedOwnerInvalid = true
+			if features.SpokeMutableFeatureGate.Enabled(ocmfeature.ManifestWorkApplyMetrics) {
+				workmetrics.ResourceApplyTotal.WithLabelValues(outcomeFailed).Inc()
+			}
+			return result
+		}
+		result.expectedOwner = expectedOwner
+	}
 
 	// ignore the required object UID to avoid UID precondition failed error
 	if len(om.obj.GetUID()) != 0 {
@@ -372,7 +409,26 @@ func (m *manifestworkReconciler) applyOneManifest(
 
 	result.strategy = strategy.Type
 	applier := m.appliers.GetApplier(strategy.Type)
+	// ReadOnly writes nothing, so it needs no ownership check.
+	checksOwner := result.expectedOwner != nil && strategy.Type != workapiv1.UpdateStrategyTypeReadOnly
+	id := workapiv1.ResourceIdentifier{
+		Group:     om.resourceMeta.Group,
+		Resource:  om.resourceMeta.Resource,
+		Namespace: om.resourceMeta.Namespace,
+		Name:      om.resourceMeta.Name,
+	}
+	if checksOwner {
+		applier = m.appliers.GetExpectedOwnerApplier(*result.expectedOwner, trackedUIDs[id])
+	}
 	result.Result, result.Error = applier.Apply(ctx, om.gvr, om.obj, requiredOwner, option, recorder)
+	if checksOwner && result.Result != nil {
+		// An object returned without the expected annotation was not adopted, for example because the
+		// adoption patch hit a conflict. Leave it out, so a retry can still adopt it.
+		if live, err := meta.Accessor(result.Result); err == nil &&
+			live.GetAnnotations()[result.expectedOwner.AnnotationKey] == result.expectedOwner.Value {
+			trackedUIDs[id] = live.GetUID()
+		}
+	}
 	if features.SpokeMutableFeatureGate.Enabled(ocmfeature.ManifestWorkApplyMetrics) {
 		outcome := outcomeApplied
 		if strategy.Type == workapiv1.UpdateStrategyTypeReadOnly {
@@ -414,6 +470,11 @@ func buildAppliedStatusCondition(result applyResult, generation int64) metav1.Co
 		// Check if this is an ignoreFields processing error
 		reason := workapiv1.AppliedManifestFailed
 		message := fmt.Sprintf("Failed to apply manifest: %v", result.Error)
+
+		var ownerConflict *apply.ExpectedOwnerConflictError
+		if errors.As(result.Error, &ownerConflict) {
+			reason = workapiv1.AppliedManifestHostingResourceConflict
+		}
 
 		// Use type-safe error detection for IgnoreFieldError
 		var ignoreFieldErr *apply.IgnoreFieldError

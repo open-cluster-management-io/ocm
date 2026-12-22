@@ -63,7 +63,10 @@ func (r *ManifestWorkReplicaSetWebhook) validateRequest(
 }
 
 func validatePlaceManifests(mwrSet *workv1alpha1.ManifestWorkReplicaSet) error {
-	return common.ManifestValidator.ValidateManifests(mwrSet.Spec.ManifestWorkTemplate.Workload.Manifests)
+	if err := common.ManifestValidator.ValidateManifests(mwrSet.Spec.ManifestWorkTemplate.Workload.Manifests); err != nil {
+		return err
+	}
+	return common.ValidateExpectedOwners(mwrSet.Spec.ManifestWorkTemplate.ManifestConfigs)
 }
 
 func checkFeatureEnabled() error {

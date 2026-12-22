@@ -8,6 +8,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 
@@ -25,7 +26,8 @@ type Applier interface {
 }
 
 type Appliers struct {
-	appliers map[workapiv1.UpdateStrategyType]Applier
+	appliers      map[workapiv1.UpdateStrategyType]Applier
+	dynamicClient dynamic.Interface
 }
 
 func NewAppliers(dynamicClient dynamic.Interface, kubeclient kubernetes.Interface, apiExtensionClient apiextensionsclient.Interface) *Appliers {
@@ -36,9 +38,15 @@ func NewAppliers(dynamicClient dynamic.Interface, kubeclient kubernetes.Interfac
 			workapiv1.UpdateStrategyTypeUpdate:          NewUpdateApply(dynamicClient, kubeclient, apiExtensionClient),
 			workapiv1.UpdateStrategyTypeReadOnly:        NewReadOnlyApply(),
 		},
+		dynamicClient: dynamicClient,
 	}
 }
 
 func (a *Appliers) GetApplier(strategy workapiv1.UpdateStrategyType) Applier {
 	return a.appliers[strategy]
+}
+
+// GetExpectedOwnerApplier returns the applier for a manifest that declares an expectedOwner.
+func (a *Appliers) GetExpectedOwnerApplier(expected workapiv1.ExpectedOwner, trackedUID types.UID) Applier {
+	return NewExpectedOwnerApply(a.dynamicClient, expected, trackedUID)
 }

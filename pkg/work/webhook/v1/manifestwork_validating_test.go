@@ -20,6 +20,7 @@ import (
 	ocmfeature "open-cluster-management.io/api/feature"
 	workv1 "open-cluster-management.io/api/work/v1"
 
+	testingcommon "open-cluster-management.io/ocm/pkg/common/testing"
 	"open-cluster-management.io/ocm/pkg/features"
 	"open-cluster-management.io/ocm/pkg/work/spoke/spoketesting"
 )
@@ -382,5 +383,21 @@ func TestManifestWorkExecutorValidate(t *testing.T) {
 				t.Errorf("case: %v, expected %v but got: %v", c.name, c.expectErr, err)
 			}
 		})
+	}
+}
+
+func TestManifestWorkExpectedOwnerValidate(t *testing.T) {
+	ctx := admission.NewContextWithRequest(t.Context(), admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
+		Resource: manifestWorkSchema, Operation: admissionv1.Create,
+		UserInfo: authenticationv1.UserInfo{Username: "test1"},
+	}})
+	work, _ := spoketesting.NewManifestWork(0, testingcommon.NewUnstructured("v1", "ConfigMap", "ns1", "test"))
+	work.Spec.ManifestConfigs = []workv1.ManifestConfigOption{{
+		ResourceIdentifier: workv1.ResourceIdentifier{Resource: "configmaps", Namespace: "ns1", Name: "*"},
+		ExpectedOwner:      &workv1.ExpectedOwner{AnnotationKey: "example.com/owner", Value: "cluster-a/addon"},
+	}}
+	err := (&ManifestWorkWebhook{}).validateRequest(work, nil, ctx)
+	if !apierrors.IsBadRequest(err) {
+		t.Fatalf("want a BadRequest for an expectedOwner with a wildcard name, got %v", err)
 	}
 }

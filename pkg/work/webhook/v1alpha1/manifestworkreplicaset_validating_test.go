@@ -10,6 +10,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	ocmfeature "open-cluster-management.io/api/feature"
+	workv1 "open-cluster-management.io/api/work/v1"
 	workv1alpha1 "open-cluster-management.io/api/work/v1alpha1"
 
 	"open-cluster-management.io/ocm/pkg/features"
@@ -123,5 +124,22 @@ func setupFeatureGate(t *testing.T) {
 	}
 	if err := defaultFG.Set(fmt.Sprintf("%s=true", ocmfeature.ManifestWorkReplicaSet)); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestWebHookValidateExpectedOwner(t *testing.T) {
+	setupFeatureGate(t)
+
+	ctx := admission.NewContextWithRequest(t.Context(), admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
+		Resource: manifestWorkReplicaSetSchema, Operation: admissionv1.Create,
+	}})
+	mwrSet := helpertest.CreateTestManifestWorkReplicaSet("mwrSet-test", "default", "place-test")
+	mwrSet.Spec.ManifestWorkTemplate.ManifestConfigs = []workv1.ManifestConfigOption{{
+		ResourceIdentifier: workv1.ResourceIdentifier{Resource: "configmaps", Namespace: "*", Name: "settings"},
+		ExpectedOwner:      &workv1.ExpectedOwner{AnnotationKey: "example.com/owner", Value: "cluster-a/addon"},
+	}}
+	err := (&ManifestWorkReplicaSetWebhook{}).validateRequest(mwrSet, nil, ctx)
+	if !apierrors.IsBadRequest(err) {
+		t.Fatalf("want a BadRequest for an expectedOwner with a wildcard namespace, got %v", err)
 	}
 }

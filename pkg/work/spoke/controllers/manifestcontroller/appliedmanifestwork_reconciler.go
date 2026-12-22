@@ -2,6 +2,7 @@ package manifestcontroller
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"sort"
 
@@ -20,6 +21,7 @@ import (
 
 	commonhelper "open-cluster-management.io/ocm/pkg/common/helpers"
 	"open-cluster-management.io/ocm/pkg/work/helper"
+	"open-cluster-management.io/ocm/pkg/work/spoke/apply"
 	"open-cluster-management.io/ocm/pkg/work/spoke/objectreader"
 )
 
@@ -54,7 +56,42 @@ func (m *appliedManifestWorkReconciler) reconcile(
 	// maintained by the manifest work.
 	var appliedResources []workapiv1.AppliedManifestResourceMeta
 	var errs []error
+	tracked := make(map[workapiv1.ResourceIdentifier]workapiv1.AppliedManifestResourceMeta, len(appliedManifestWork.Status.AppliedResources))
+	for _, resource := range appliedManifestWork.Status.AppliedResources {
+		tracked[resource.ResourceIdentifier] = resource
+	}
+	hasExpectedOwner := false
 	for _, result := range results {
+		id := workapiv1.ResourceIdentifier{
+			Group:     result.resourceMeta.Group,
+			Resource:  result.resourceMeta.Resource,
+			Namespace: result.resourceMeta.Namespace,
+			Name:      result.resourceMeta.Name,
+		}
+		if result.expectedOwnerInvalid {
+			// The owner is unknown, so the live object can belong to another owner. Keep only what is
+			// already tracked, with the owner it was tracked for.
+			hasExpectedOwner = true
+			if resource, ok := tracked[id]; ok {
+				appliedResources = append(appliedResources, resource)
+			}
+			continue
+		}
+		if result.expectedOwner != nil {
+			hasExpectedOwner = true
+			uid := expectedOwnerUID(result, types.UID(tracked[id].UID))
+			if uid == "" {
+				continue
+			}
+			appliedResources = append(appliedResources, workapiv1.AppliedManifestResourceMeta{
+				ResourceIdentifier: id,
+				Version:            result.resourceMeta.Version,
+				UID:                string(uid),
+				ExpectedOwner:      result.expectedOwner,
+			})
+			continue
+		}
+
 		uid, err := m.getUIDFromResult(ctx, result)
 		switch {
 		case errors.IsNotFound(err):
@@ -80,14 +117,18 @@ func (m *appliedManifestWorkReconciler) reconcile(
 			UID:     string(uid),
 		})
 	}
+	// delete applied resources which are no longer maintained by manifest work
+	noLongerMaintainedResources := helper.FindUntrackedResources(appliedManifestWork.Status.AppliedResources, appliedResources)
 	if len(errs) != 0 {
+		if hasExpectedOwner {
+			// Don't lose a UID acquired in this pass because another manifest failed: a resource
+			// created for an expected owner must stay tracked so it can be cleaned up.
+			appliedManifestWork.Status.AppliedResources = append(appliedResources, noLongerMaintainedResources...)
+		}
 		return manifestWork, appliedManifestWork, results, utilerrors.NewAggregate(errs)
 	}
 
 	owner := helper.NewAppliedManifestWorkOwner(appliedManifestWork)
-
-	// delete applied resources which are no longer maintained by manifest work
-	noLongerMaintainedResources := helper.FindUntrackedResources(appliedManifestWork.Status.AppliedResources, appliedResources)
 
 	reason := fmt.Sprintf("it is no longer maintained by manifestwork %s", manifestWork.Name)
 
@@ -98,6 +139,11 @@ func (m *appliedManifestWorkReconciler) reconcile(
 	resourcesPendingFinalization, errs := helper.DeleteAppliedResources(
 		ctx, noLongerMaintainedResources, reason, m.spokeDynamicClient, *owner)
 	if len(errs) != 0 {
+		if hasExpectedOwner {
+			// Same as above. Keep every stale resource, since the errors don't say which ones are left;
+			// the next sync without errors drops those that are gone.
+			appliedManifestWork.Status.AppliedResources = append(appliedResources, noLongerMaintainedResources...)
+		}
 		return manifestWork, appliedManifestWork, results, utilerrors.NewAggregate(errs)
 	}
 
@@ -137,6 +183,23 @@ func (m *appliedManifestWorkReconciler) reconcile(
 	}
 
 	return manifestWork, appliedManifestWork, results, nil
+}
+
+// expectedOwnerUID returns the UID to track for a manifest with an expectedOwner. Only an object the
+// applier checked can introduce a UID; it never looks the resource up by name, since that could track an
+// object of another owner. After an ownership conflict it keeps the UID tracked before, so the resource
+// is not treated as dropped from the Work and deleted by stale-resource cleanup.
+func expectedOwnerUID(result applyResult, tracked types.UID) types.UID {
+	var conflict *apply.ExpectedOwnerConflictError
+	if tracked != "" && stderrors.As(result.Error, &conflict) {
+		return tracked
+	}
+	if result.Result != nil {
+		if accessor, err := meta.Accessor(result.Result); err == nil && accessor.GetUID() != "" {
+			return accessor.GetUID()
+		}
+	}
+	return tracked
 }
 
 // getUIDFromResult get uid of the resource from result at first, call api to get if it is not in the result

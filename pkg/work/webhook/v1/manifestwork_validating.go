@@ -50,6 +50,10 @@ func (r *ManifestWorkWebhook) validateRequest(newWork, oldWork *workv1.ManifestW
 		return apierrors.NewBadRequest(err.Error())
 	}
 
+	if err := common.ValidateExpectedOwners(newWork.Spec.ManifestConfigs); err != nil {
+		return apierrors.NewBadRequest(err.Error())
+	}
+
 	req, err := admission.RequestFromContext(ctx)
 	if err != nil {
 		return apierrors.NewBadRequest(err.Error())
