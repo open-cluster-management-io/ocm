@@ -3,6 +3,7 @@ package addon
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
@@ -31,6 +32,8 @@ type AddOn struct {
 	prioritizerName string
 	resourceName    string
 	scoreName       string
+	// The scheduler builds a new prioritizer for each scheduling cycle.
+	nextExpiry *time.Time
 }
 
 type AddOnBuilder struct {
@@ -70,6 +73,7 @@ func (c *AddOn) Description() string {
 
 func (c *AddOn) Score(ctx context.Context, placement *clusterapiv1beta1.Placement,
 	clusters []*clusterapiv1.ManagedCluster) (plugins.PluginScoreResult, *framework.Status) {
+	c.nextExpiry = nil
 	scores := map[string]int64{}
 	expiredScores := ""
 	status := framework.NewStatus(c.Name(), framework.Success, "")
@@ -87,7 +91,10 @@ func (c *AddOn) Score(ctx context.Context, placement *clusterapiv1beta1.Placemen
 		}
 
 		// check score valid time
-		if (addOnScores.Status.ValidUntil != nil) && AddOnClock.Now().After(addOnScores.Status.ValidUntil.Time) {
+		validUntil := addOnScores.Status.ValidUntil
+		// A score is expired once validUntil is reached, so the requeue at
+		// validUntil does not see it as still valid.
+		if validUntil != nil && !AddOnClock.Now().Before(validUntil.Time) {
 			expiredScores = fmt.Sprintf("%s %s/%s", expiredScores, namespace, c.resourceName)
 			continue
 		}
@@ -96,6 +103,10 @@ func (c *AddOn) Score(ctx context.Context, placement *clusterapiv1beta1.Placemen
 		for _, v := range addOnScores.Status.Scores {
 			if v.Name == c.scoreName {
 				scores[cluster.Name] = int64(v.Value)
+				if validUntil != nil && (c.nextExpiry == nil || validUntil.Time.Before(*c.nextExpiry)) {
+					expiry := validUntil.Time
+					c.nextExpiry = &expiry
+				}
 			}
 		}
 	}
@@ -114,5 +125,5 @@ func (c *AddOn) Score(ctx context.Context, placement *clusterapiv1beta1.Placemen
 }
 
 func (c *AddOn) RequeueAfter(ctx context.Context, placement *clusterapiv1beta1.Placement) (plugins.PluginRequeueResult, *framework.Status) {
-	return plugins.PluginRequeueResult{}, framework.NewStatus(c.Name(), framework.Success, "")
+	return plugins.PluginRequeueResult{RequeueTime: c.nextExpiry}, framework.NewStatus(c.Name(), framework.Success, "")
 }
