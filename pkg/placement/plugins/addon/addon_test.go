@@ -111,7 +111,7 @@ func TestScoreClusterWithAddOn(t *testing.T) {
 			scoreResult, status := addon.Score(t.Context(), c.placement, c.clusters)
 			scores := scoreResult.Scores
 			err := status.AsError()
-			if err != nil && err.Error() != c.expectedErr.Error() {
+			if (err == nil) != (c.expectedErr == nil) || (err != nil && err.Error() != c.expectedErr.Error()) {
 				t.Errorf("expect err %v but get %v", c.expectedErr, err)
 			}
 
