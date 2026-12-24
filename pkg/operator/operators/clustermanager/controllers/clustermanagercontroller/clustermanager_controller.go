@@ -246,7 +246,11 @@ func (n *clusterManagerController) sync(ctx context.Context, controllerContext f
 	config.AddOnManagerEnabled = helpers.FeatureGateEnabled(addonFeatureGates, ocmfeature.DefaultHubAddonManagerFeatureGates, ocmfeature.AddonManagement)
 
 	// Compute and populate the value of managed cluster identity creator role to be used in cluster manager registration service account
-	config.ManagedClusterIdentityCreatorRole = getIdentityCreatorRoleAndTags(*clusterManager)
+	identityCreatorRole, err := getIdentityCreatorRoleAndTags(*clusterManager)
+	if err != nil {
+		return err
+	}
+	config.ManagedClusterIdentityCreatorRole = identityCreatorRole
 	if awsIrsa := getAwsIrsaConfig(*clusterManager); awsIrsa != nil {
 		config.AwsCredentialSource = string(awsIrsa.CredentialSource)
 	}
@@ -587,13 +591,16 @@ func getAwsIrsaConfig(cm operatorapiv1.ClusterManager) *operatorapiv1.AwsIrsaCon
 	return nil
 }
 
-func getIdentityCreatorRoleAndTags(cm operatorapiv1.ClusterManager) string {
+func getIdentityCreatorRoleAndTags(cm operatorapiv1.ClusterManager) (string, error) {
 	awsIrsa := getAwsIrsaConfig(cm)
 	// With Pod Identity the role comes from the association; the IRSA annotation would take precedence over it.
 	if awsIrsa == nil || awsIrsa.CredentialSource == operatorapiv1.AwsCredentialSourcePodIdentity {
-		return ""
+		return "", nil
 	}
-	hubClusterAccountId, hubClusterName := commonhelper.GetAwsAccountIdAndClusterName(awsIrsa.HubClusterArn)
+	hubClusterAccountId, hubClusterName, err := commonhelper.GetAwsAccountIdAndClusterName(awsIrsa.HubClusterArn)
+	if err != nil {
+		return "", fmt.Errorf("invalid hubClusterArn in the aws-irsa registration driver: %w", err)
+	}
 	return commonhelper.BuildIamRoleArn(commonhelper.GetAwsPartition(awsIrsa.HubClusterArn), hubClusterAccountId,
-		hubClusterName+"_managed-cluster-identity-creator")
+		hubClusterName+"_managed-cluster-identity-creator"), nil
 }

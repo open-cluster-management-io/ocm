@@ -158,15 +158,23 @@ type ManagedClusterIamRole struct {
 	AwsIrsa *AwsIrsa
 }
 
-func (managedClusterIamRole *ManagedClusterIamRole) arn() string {
-	managedClusterAccountId, managedClusterName := commonhelpers.GetAwsAccountIdAndClusterName(managedClusterIamRole.AwsIrsa.ManagedClusterArn)
-	hubClusterAccountId, hubClusterName := commonhelpers.GetAwsAccountIdAndClusterName(managedClusterIamRole.AwsIrsa.HubClusterArn)
+// arn returns the managed cluster IAM role ARN and the role suffix shared with the hub.
+func (managedClusterIamRole *ManagedClusterIamRole) arn() (string, string, error) {
+	managedClusterAccountId, managedClusterName, err := commonhelpers.GetAwsAccountIdAndClusterName(managedClusterIamRole.AwsIrsa.ManagedClusterArn)
+	if err != nil {
+		return "", "", fmt.Errorf("ManagedClusterArn: %w", err)
+	}
+	hubClusterAccountId, hubClusterName, err := commonhelpers.GetAwsAccountIdAndClusterName(managedClusterIamRole.AwsIrsa.HubClusterArn)
+	if err != nil {
+		return "", "", fmt.Errorf("HubClusterArn: %w", err)
+	}
 	md5HashUniqueIdentifier := commonhelpers.Md5HashSuffix(hubClusterAccountId, hubClusterName, managedClusterAccountId, managedClusterName)
 
 	//arn:<partition>:iam::<managed-cluster-account-id>:role/ocm-managed-cluster-<md5-hash-unique-identifier>
 	// The role is created in the managed cluster's account, so it inherits that cluster's partition.
 	partition := commonhelpers.GetAwsPartition(managedClusterIamRole.AwsIrsa.ManagedClusterArn)
-	return commonhelpers.BuildIamRoleArn(partition, managedClusterAccountId, "ocm-managed-cluster-"+md5HashUniqueIdentifier)
+	return commonhelpers.BuildIamRoleArn(partition, managedClusterAccountId, "ocm-managed-cluster-"+md5HashUniqueIdentifier),
+		md5HashUniqueIdentifier, nil
 }
 
 // klusterletConfig is used to render the template of hub manifests
@@ -488,10 +496,12 @@ func (n *klusterletController) sync(ctx context.Context, controllerContext facto
 			managedClusterIamRole := ManagedClusterIamRole{
 				AwsIrsa: config.RegistrationDriver.AwsIrsa,
 			}
-			config.ManagedClusterRoleArn = managedClusterIamRole.arn()
-			managedClusterAccountId, managedClusterName := commonhelpers.GetAwsAccountIdAndClusterName(managedClusterIamRole.AwsIrsa.ManagedClusterArn)
-			hubClusterAccountId, hubClusterName := commonhelpers.GetAwsAccountIdAndClusterName(managedClusterIamRole.AwsIrsa.HubClusterArn)
-			config.ManagedClusterRoleSuffix = commonhelpers.Md5HashSuffix(hubClusterAccountId, hubClusterName, managedClusterAccountId, managedClusterName)
+			roleArn, roleSuffix, err := managedClusterIamRole.arn()
+			if err != nil {
+				return fmt.Errorf("invalid aws-irsa registration driver on Klusterlet %s: %w", klusterlet.Name, err)
+			}
+			config.ManagedClusterRoleArn = roleArn
+			config.ManagedClusterRoleSuffix = roleSuffix
 		} else {
 			config.RegistrationDriver = RegistrationDriver{
 				AuthType: klusterlet.Spec.RegistrationConfiguration.RegistrationDriver.AuthType,

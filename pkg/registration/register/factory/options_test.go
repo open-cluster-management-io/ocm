@@ -52,10 +52,31 @@ func TestValidate(t *testing.T) {
 			opt: &Options{
 				RegistrationAuth: "awsirsa",
 				AWSIRSAOption: &awsirsa.AWSOption{
-					HubClusterArn: "arn:aws:iam::123456789012:role/aws-iam-authenticator",
+					HubClusterArn: "arn:aws:eks:us-west-2:123456789012:cluster/hub-cluster1",
 				},
 			},
 			expectErr: false,
+		},
+		{
+			name: "aws validate rejects a hub ARN that is not an EKS cluster",
+			opt: &Options{
+				RegistrationAuth: "awsirsa",
+				AWSIRSAOption: &awsirsa.AWSOption{
+					HubClusterArn: "arn:aws:iam::123456789012:role/aws-iam-authenticator",
+				},
+			},
+			expectErr: true,
+		},
+		{
+			name: "aws validate rejects a malformed managed cluster ARN",
+			opt: &Options{
+				RegistrationAuth: "awsirsa",
+				AWSIRSAOption: &awsirsa.AWSOption{
+					HubClusterArn:     "arn:aws:eks:us-west-2:123456789012:cluster/hub-cluster1",
+					ManagedClusterArn: "not-an-arn",
+				},
+			},
+			expectErr: true,
 		},
 		{
 			name: "grpc validate",

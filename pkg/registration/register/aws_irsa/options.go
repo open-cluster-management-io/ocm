@@ -2,8 +2,11 @@ package aws_irsa
 
 import (
 	"errors"
+	"fmt"
 
 	"github.com/spf13/pflag"
+
+	"open-cluster-management.io/ocm/pkg/common/helpers"
 )
 
 // AWSOption includes options that is used to monitor ManagedClusters
@@ -29,6 +32,14 @@ func (o *AWSOption) AddFlags(fs *pflag.FlagSet) {
 func (o *AWSOption) Validate() error {
 	if o.HubClusterArn == "" {
 		return errors.New("EksHubClusterArn cannot be empty if RegistrationAuth is awsirsa")
+	}
+	if _, _, err := helpers.GetAwsAccountIdAndClusterName(o.HubClusterArn); err != nil {
+		return fmt.Errorf("--hub-cluster-arn: %w", err)
+	}
+	if o.ManagedClusterArn != "" {
+		if _, _, err := helpers.GetAwsAccountIdAndClusterName(o.ManagedClusterArn); err != nil {
+			return fmt.Errorf("--managed-cluster-arn: %w", err)
+		}
 	}
 	return nil
 }
