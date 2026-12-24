@@ -23,7 +23,7 @@ type AddonClientSetWrapper struct {
 
 var _ addonclientset.Interface = &AddonClientSetWrapper{}
 
-func (a AddonClientSetWrapper) Discovery() discovery.DiscoveryInterface {
+func (a AddonClientSetWrapper) Discovery() discovery.DiscoveryInterfaces {
 	panic("Discovery is unsupported")
 }
 

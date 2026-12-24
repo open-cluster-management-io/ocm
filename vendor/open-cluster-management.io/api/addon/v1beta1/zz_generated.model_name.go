@@ -12,6 +12,11 @@ func (in AddOnConfig) OpenAPIModelName() string {
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.
+func (in AddOnDependency) OpenAPIModelName() string {
+	return "io.open-cluster-management.api.addon.v1beta1.AddOnDependency"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
 func (in AddOnDeploymentConfig) OpenAPIModelName() string {
 	return "io.open-cluster-management.api.addon.v1beta1.AddOnDeploymentConfig"
 }
