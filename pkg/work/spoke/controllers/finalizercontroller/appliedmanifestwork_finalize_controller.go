@@ -112,8 +112,13 @@ func (m *AppliedManifestWorkFinalizeController) syncAppliedManifestWork(ctx cont
 	if others, rbac := splitRBACResources(resources); len(others) != 0 {
 		resources, deferred = others, rbac
 	}
-	resourcesPendingFinalization, errs := helper.DeleteAppliedResources(
-		ctx, resources, reason, m.spokeDynamicClient, *owner)
+	deleteOption, err := helper.HostingOrphanPolicy(appliedManifestWork)
+	if err != nil {
+		return err
+	}
+	resourcesPendingFinalization, errs := helper.DeleteAppliedResourcesWithHostingOwner(
+		ctx, resources, reason, m.spokeDynamicClient, *owner,
+		helper.ExpectedHostingOwner(appliedManifestWork.Labels), deleteOption)
 	if len(errs) != 0 {
 		return utilerrors.NewAggregate(errs)
 	}

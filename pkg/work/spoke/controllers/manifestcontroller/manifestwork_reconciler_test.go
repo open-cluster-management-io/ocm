@@ -3,6 +3,7 @@ package manifestcontroller
 import (
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -1692,4 +1693,97 @@ func TestApplyManifestsInDependencyOrder(t *testing.T) {
 		}
 	}
 
+}
+
+func TestHostingOwnerLabelChangeAndRecovery(t *testing.T) {
+	work, _ := spoketesting.NewManifestWork(0)
+	work.Finalizers = []string{workapiv1.ManifestWorkFinalizer}
+	applied := spoketesting.NewAppliedManifestWork("", 0, "amw")
+	applied.Labels = map[string]string{helper.HostingOwnerLabel: "cluster_addon"}
+	work.Labels = map[string]string{helper.HostingOwnerLabel: "other_addon"}
+	for _, reason := range []string{helper.HostingOwnerChanged, "AppliedManifestWorkComplete"} {
+		c := newController(t, work, applied, spoketesting.NewFakeRestMapper()).withUnstructuredObject()
+		queue := testingcommon.NewFakeSyncContext(t, work.Name)
+		t.Cleanup(queue.Queue().ShutDown)
+		if err := c.toController().sync(t.Context(), queue, work.Name); err != nil {
+			t.Fatal(err)
+		}
+		updated, err := c.workClient.WorkV1().ManifestWorks(work.Namespace).Get(t.Context(), work.Name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cond := meta.FindStatusCondition(updated.Status.Conditions, workapiv1.WorkApplied)
+		if cond == nil || cond.Reason != reason {
+			t.Fatalf("got %v, want %s", cond, reason)
+		}
+		work = updated
+		work.Labels = applied.Labels
+	}
+}
+
+func TestDeletingHostingClaimRequeuesActiveWork(t *testing.T) {
+	work, _ := spoketesting.NewManifestWork(0)
+	work.Finalizers = []string{workapiv1.ManifestWorkFinalizer}
+	work.Labels = map[string]string{helper.HostingOwnerLabel: "cluster_addon"}
+	applied := spoketesting.NewAppliedManifestWork("", 0, "amw")
+	applied.Labels = work.Labels
+	now := metav1.Now()
+	applied.DeletionTimestamp = &now
+	c := newController(t, work, applied, spoketesting.NewFakeRestMapper()).withUnstructuredObject()
+	syncCtx := testingcommon.NewFakeSyncContext(t, work.Name)
+	t.Cleanup(syncCtx.Queue().ShutDown)
+	originalInterval := ResyncInterval
+	ResyncInterval = 0
+	defer func() { ResyncInterval = originalInterval }()
+	if err := c.toController().sync(t.Context(), syncCtx, work.Name); err != nil {
+		t.Fatal(err)
+	}
+	if syncCtx.Queue().Len() != 1 {
+		t.Fatal("active Work needs to recreate the AppliedManifestWork after deletion")
+	}
+	testingcommon.AssertNoActions(t, c.dynamicClient.Actions())
+}
+
+func TestClaimRecordsRecreatedUIDOnHubStatusConflict(t *testing.T) {
+	obj := testingcommon.NewUnstructured("v1", "Secret", "ns1", "claim")
+	obj.SetAnnotations(map[string]string{helper.HostingAddonAnnotation: "cluster/addon"})
+	work, _ := spoketesting.NewManifestWork(0, obj)
+	work.Labels = map[string]string{helper.HostingOwnerLabel: "cluster_addon"}
+	work.Finalizers = []string{workapiv1.ManifestWorkFinalizer}
+	id := workapiv1.ResourceIdentifier{Resource: "secrets", Namespace: "ns1", Name: "claim"}
+	work.Spec.ManifestConfigs = []workapiv1.ManifestConfigOption{{ResourceIdentifier: id, UpdateStrategy: &workapiv1.UpdateStrategy{
+		Type: workapiv1.UpdateStrategyTypeServerSideApply, ServerSideApply: &workapiv1.ServerSideApplyConfig{Force: true},
+	}}}
+	applied := spoketesting.NewAppliedManifestWork("", 0, "amw")
+	applied.Labels = work.Labels
+	applied.Status.AppliedResources = []workapiv1.AppliedManifestResourceMeta{{ResourceIdentifier: id, Version: "v1", UID: "old"}}
+	tc := newController(t, work, applied, spoketesting.NewFakeRestMapper()).withUnstructuredObject().withKubeObject()
+	if err := tc.workClient.Tracker().Add(applied.DeepCopy()); err != nil {
+		t.Fatal(err)
+	}
+	tc.dynamicClient.PrependReactor("create", "secrets", func(a clienttesting.Action) (bool, runtime.Object, error) {
+		created := a.(clienttesting.CreateAction).GetObject().(*unstructured.Unstructured).DeepCopy()
+		created.SetUID("recreated")
+		return true, created, nil
+	})
+	hubConflict := errors.NewConflict(workapiv1.Resource("manifestworks"), work.Name, fmt.Errorf("hub status changed"))
+	tc.workClient.PrependReactor("patch", "manifestworks", func(_ clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, hubConflict
+	})
+	c := tc.toController()
+	c.reconcilers = append(c.reconcilers, &appliedManifestWorkReconciler{
+		spokeDynamicClient: tc.dynamicClient, rateLimiter: workqueue.DefaultTypedControllerRateLimiter[string](),
+	})
+	queue := testingcommon.NewFakeSyncContext(t, work.Name)
+	t.Cleanup(queue.Queue().ShutDown)
+	if err := c.sync(t.Context(), queue, work.Name); !stderrors.Is(err, hubConflict) {
+		t.Fatalf("expected hub conflict, got %v", err)
+	}
+	updated, err := tc.workClient.WorkV1().AppliedManifestWorks().Get(t.Context(), applied.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := updated.Status.AppliedResources; len(got) != 1 || got[0].UID != "recreated" {
+		t.Fatalf("expected the recreated UID to be recorded, got %+v", got)
+	}
 }

@@ -7,7 +7,10 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -16,6 +19,7 @@ import (
 
 	workapiv1 "open-cluster-management.io/api/work/v1"
 
+	"open-cluster-management.io/ocm/pkg/work/helper"
 	"open-cluster-management.io/ocm/test/integration/util"
 )
 
@@ -57,6 +61,190 @@ var _ = Describe("ManifestWork Update Strategy", func() {
 		}
 		err := spokeKubeClient.CoreV1().Namespaces().Delete(ctx, clusterName, metav1.DeleteOptions{})
 		Expect(err).ToNot(HaveOccurred())
+	})
+
+	It("removes a field declared at hosting claim creation while preserving other managers' fields", func(ctx SpecContext) {
+		cm := util.NewConfigmap(clusterName, "claim", map[string]string{"keep": "yes", "remove": "yes"}, nil)
+		cm.Annotations = map[string]string{helper.HostingAddonAnnotation: clusterName + "/addon"}
+		work.Labels = map[string]string{helper.HostingOwnerLabel: clusterName + "_addon"}
+		work.Spec.Workload.Manifests = []workapiv1.Manifest{util.ToManifest(cm)}
+		work.Spec.ManifestConfigs = []workapiv1.ManifestConfigOption{{
+			ResourceIdentifier: workapiv1.ResourceIdentifier{Resource: "configmaps", Namespace: clusterName, Name: cm.Name},
+			UpdateStrategy: &workapiv1.UpdateStrategy{Type: workapiv1.UpdateStrategyTypeServerSideApply,
+				ServerSideApply: &workapiv1.ServerSideApplyConfig{Force: true}},
+		}}
+		works := hubWorkClient.WorkV1().ManifestWorks(clusterName)
+		_, err := works.Create(ctx, work, metav1.CreateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		util.AssertWorkCondition(clusterName, workName, hubWorkClient, workapiv1.WorkApplied, metav1.ConditionTrue,
+			[]metav1.ConditionStatus{metav1.ConditionTrue}, eventuallyTimeout, eventuallyInterval)
+		maps := spokeKubeClient.CoreV1().ConfigMaps(clusterName)
+		_, err = maps.Patch(ctx, cm.Name, types.MergePatchType, []byte(`{"data":{"external":"yes"}}`), metav1.PatchOptions{FieldManager: "external"})
+		Expect(err).NotTo(HaveOccurred())
+		delete(cm.Data, "remove")
+		Eventually(func() error {
+			current, err := works.Get(ctx, workName, metav1.GetOptions{})
+			if err != nil {
+				return err
+			}
+			current.Spec.Workload.Manifests = []workapiv1.Manifest{util.ToManifest(cm)}
+			_, err = works.Update(ctx, current, metav1.UpdateOptions{})
+			return err
+		}, eventuallyTimeout, eventuallyInterval).Should(Succeed())
+		Eventually(func(g Gomega) {
+			result, err := maps.Get(ctx, cm.Name, metav1.GetOptions{})
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(result.Data).To(Equal(map[string]string{"keep": "yes", "external": "yes"}))
+		}, eventuallyTimeout, eventuallyInterval).Should(Succeed())
+
+		By("using the same SSA manager in a second Work without transferring the first Work's owner reference")
+		second := work.DeepCopy()
+		second.Name += "-second"
+		second.Spec.Workload.Manifests = []workapiv1.Manifest{util.ToManifest(cm)}
+		_, err = works.Create(ctx, second, metav1.CreateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		util.AssertWorkCondition(clusterName, second.Name, hubWorkClient, workapiv1.WorkApplied, metav1.ConditionTrue,
+			[]metav1.ConditionStatus{metav1.ConditionTrue}, eventuallyTimeout, eventuallyInterval)
+		shared, err := maps.Get(ctx, cm.Name, metav1.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(shared.OwnerReferences).To(HaveLen(2))
+		Expect(works.Delete(ctx, second.Name, metav1.DeleteOptions{})).To(Succeed())
+		Eventually(func() bool {
+			_, err := works.Get(ctx, second.Name, metav1.GetOptions{})
+			return apierrors.IsNotFound(err)
+		}, eventuallyTimeout, eventuallyInterval).Should(BeTrue())
+		survivor, err := maps.Get(ctx, cm.Name, metav1.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(survivor.UID).To(Equal(shared.UID))
+		Expect(survivor.OwnerReferences).To(HaveLen(1))
+		Expect(survivor.OwnerReferences[0].Name).To(Equal(util.AppliedManifestWorkName(hubHash, work)))
+
+		By("honoring selective orphaning when a formerly writable claim is retired read-only")
+		Eventually(func() error {
+			current, err := works.Get(ctx, workName, metav1.GetOptions{})
+			if err != nil {
+				return err
+			}
+			current.Spec.ManifestConfigs[0].UpdateStrategy = &workapiv1.UpdateStrategy{Type: workapiv1.UpdateStrategyTypeReadOnly}
+			current.Spec.DeleteOption = &workapiv1.DeleteOption{
+				PropagationPolicy: workapiv1.DeletePropagationPolicyTypeSelectivelyOrphan,
+				SelectivelyOrphan: &workapiv1.SelectivelyOrphan{OrphaningRules: []workapiv1.OrphaningRule{{
+					Resource: "configmaps", Namespace: clusterName, Name: cm.Name,
+				}}},
+			}
+			_, err = works.Update(ctx, current, metav1.UpdateOptions{})
+			return err
+		}, eventuallyTimeout, eventuallyInterval).Should(Succeed())
+		Expect(works.Delete(ctx, workName, metav1.DeleteOptions{})).To(Succeed())
+		Eventually(func() bool {
+			_, err := works.Get(ctx, workName, metav1.GetOptions{})
+			return apierrors.IsNotFound(err)
+		}, eventuallyTimeout, eventuallyInterval).Should(BeTrue())
+		orphan, err := maps.Get(ctx, cm.Name, metav1.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(orphan.UID).To(Equal(shared.UID))
+		Expect(orphan.OwnerReferences).To(BeEmpty())
+
+	})
+
+	It("cleans up an acquired hosting claim after an invalid update and preserves a foreign binding", func(ctx SpecContext) {
+		works := hubWorkClient.WorkV1().ManifestWorks(clusterName)
+		bindings := spokeKubeClient.RbacV1().ClusterRoleBindings()
+		owner := clusterName + "/addon"
+		owned := &rbacv1.ClusterRoleBinding{
+			TypeMeta:   metav1.TypeMeta{APIVersion: rbacv1.SchemeGroupVersion.String(), Kind: "ClusterRoleBinding"},
+			ObjectMeta: metav1.ObjectMeta{Name: workName, Annotations: map[string]string{helper.HostingAddonAnnotation: owner}},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "original"},
+		}
+		live, err := bindings.Create(ctx, owned, metav1.CreateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		foreign := owned.DeepCopy()
+		foreign.Name += "-foreign"
+		foreign.Annotations[helper.HostingAddonAnnotation] = "other/addon"
+		other, err := bindings.Create(ctx, foreign, metav1.CreateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func(ctx SpecContext) {
+			Expect(bindings.Delete(ctx, foreign.Name, metav1.DeleteOptions{})).To(Succeed())
+		})
+
+		id := workapiv1.ResourceIdentifier{Group: rbacv1.GroupName, Resource: "clusterrolebindings", Name: owned.Name}
+		work.Spec.Workload.Manifests = []workapiv1.Manifest{util.ToManifest(owned)}
+		work.Spec.ManifestConfigs = []workapiv1.ManifestConfigOption{
+			{ResourceIdentifier: id, UpdateStrategy: &workapiv1.UpdateStrategy{Type: workapiv1.UpdateStrategyTypeReadOnly}},
+		}
+		_, err = works.Create(ctx, work, metav1.CreateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		util.AssertWorkCondition(clusterName, workName, hubWorkClient, workapiv1.WorkApplied, metav1.ConditionTrue,
+			[]metav1.ConditionStatus{metav1.ConditionTrue}, eventuallyTimeout, eventuallyInterval)
+
+		By("adding the owner to the existing Work and requesting an immutable roleRef change")
+		owned.RoleRef.Name = "different"
+		foreign.Annotations[helper.HostingAddonAnnotation] = owner
+		strategy := &workapiv1.UpdateStrategy{Type: workapiv1.UpdateStrategyTypeServerSideApply, ServerSideApply: &workapiv1.ServerSideApplyConfig{Force: true}}
+		foreignID := id
+		foreignID.Name = foreign.Name
+		Eventually(func() error {
+			current, err := works.Get(ctx, workName, metav1.GetOptions{})
+			if err != nil {
+				return err
+			}
+			current.Labels = map[string]string{helper.HostingOwnerLabel: clusterName + "_addon"}
+			current.Spec.Workload.Manifests = []workapiv1.Manifest{util.ToManifest(owned), util.ToManifest(foreign)}
+			current.Spec.ManifestConfigs = []workapiv1.ManifestConfigOption{
+				{ResourceIdentifier: id, UpdateStrategy: strategy},
+				{ResourceIdentifier: foreignID, UpdateStrategy: strategy,
+					FeedbackRules: []workapiv1.FeedbackRule{{Type: workapiv1.JSONPathsType,
+						JsonPaths: []workapiv1.JsonPath{{Name: "role", Path: ".roleRef.name"}}}},
+					ConditionRules: []workapiv1.ConditionRule{{Type: workapiv1.CelConditionExpressionsType,
+						Condition: workapiv1.ManifestComplete, CelExpressions: []string{"true"}}},
+				},
+			}
+			_, err = works.Update(ctx, current, metav1.UpdateOptions{})
+			return err
+		}, eventuallyTimeout, eventuallyInterval).Should(Succeed())
+
+		Eventually(func(g Gomega) {
+			current, err := works.Get(ctx, workName, metav1.GetOptions{})
+			g.Expect(err).NotTo(HaveOccurred())
+			conditions := current.Status.ResourceStatus.Manifests
+			g.Expect(conditions).To(HaveLen(2))
+			for _, manifest := range conditions {
+				condition := meta.FindStatusCondition(manifest.Conditions, workapiv1.ManifestApplied)
+				g.Expect(condition).NotTo(BeNil())
+				g.Expect(condition.Status).To(Equal(metav1.ConditionFalse))
+				g.Expect(condition.ObservedGeneration).To(Equal(current.Generation))
+				if manifest.ResourceMeta.Name == foreign.Name {
+					g.Expect(condition.Reason).To(Equal(helper.HostingResourceConflict))
+					available := meta.FindStatusCondition(manifest.Conditions, workapiv1.ManifestAvailable)
+					g.Expect(available).NotTo(BeNil())
+					g.Expect(available.Status).To(Equal(metav1.ConditionUnknown))
+					g.Expect(meta.IsStatusConditionTrue(manifest.Conditions, workapiv1.ManifestComplete)).To(BeFalse())
+					g.Expect(manifest.StatusFeedbacks.Values).To(BeEmpty())
+				} else {
+					g.Expect(condition.Reason).To(Equal(workapiv1.AppliedManifestFailed))
+					g.Expect(condition.Message).To(ContainSubstring("roleRef"))
+				}
+			}
+			amw, err := spokeWorkClient.WorkV1().AppliedManifestWorks().Get(ctx, util.AppliedManifestWorkName(hubHash, work), metav1.GetOptions{})
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(helper.ExpectedHostingOwner(amw.Labels)).To(Equal(owner))
+			g.Expect(amw.Status.AppliedResources).To(HaveLen(1))
+			g.Expect(amw.Status.AppliedResources[0].UID).To(Equal(string(live.UID)))
+			binding, err := bindings.Get(ctx, owned.Name, metav1.GetOptions{})
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(helper.IsOwnedBy(*helper.NewAppliedManifestWorkOwner(amw), binding.OwnerReferences)).To(BeTrue())
+		}, eventuallyTimeout, eventuallyInterval).Should(Succeed())
+		Expect(works.Delete(ctx, workName, metav1.DeleteOptions{})).To(Succeed())
+		Eventually(func() bool {
+			_, err := works.Get(ctx, workName, metav1.GetOptions{})
+			return apierrors.IsNotFound(err)
+		}, eventuallyTimeout, eventuallyInterval).Should(BeTrue())
+		_, err = bindings.Get(ctx, owned.Name, metav1.GetOptions{})
+		Expect(apierrors.IsNotFound(err)).To(BeTrue())
+		survivor, err := bindings.Get(ctx, foreign.Name, metav1.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(survivor.UID).To(Equal(other.UID))
+		Expect(survivor.OwnerReferences).To(BeEmpty())
 	})
 
 	Context("Create only strategy", func() {

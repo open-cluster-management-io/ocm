@@ -128,7 +128,13 @@ func (m *ManifestWorkFinalizeController) deleteAppliedManifestWork(ctx context.C
 		return nil
 	case err != nil:
 		return err
-	case !appliedManifestWork.DeletionTimestamp.IsZero():
+	}
+
+	appliedManifestWork, err = helper.RecordHostingClaim(ctx, m.appliedManifestWorkClient, appliedManifestWork, work)
+	if err != nil {
+		return err
+	}
+	if !appliedManifestWork.DeletionTimestamp.IsZero() {
 		return nil
 	}
 
@@ -145,5 +151,9 @@ func (m *ManifestWorkFinalizeController) deleteAppliedManifestWork(ctx context.C
 		return err
 	}
 
-	return m.appliedManifestWorkClient.Delete(ctx, appliedManifestWorkName, metav1.DeleteOptions{})
+	options := metav1.DeleteOptions{}
+	if appliedManifestWork.Labels[helper.HostingOwnerLabel] != "" {
+		options.Preconditions = &metav1.Preconditions{UID: &appliedManifestWork.UID, ResourceVersion: &appliedManifestWork.ResourceVersion}
+	}
+	return m.appliedManifestWorkClient.Delete(ctx, appliedManifestWorkName, options)
 }
