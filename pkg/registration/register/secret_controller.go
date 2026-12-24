@@ -1,8 +1,10 @@
 package register
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -29,6 +31,7 @@ type secretController struct {
 	statusUpdater        StatusUpdateFunc
 	additionalSecretData map[string][]byte
 	secretToSave         *corev1.Secret
+	condToSave           *metav1.Condition
 
 	managementCoreClient corev1client.CoreV1Interface
 }
@@ -127,6 +130,42 @@ func (c *secretController) sync(ctx context.Context, syncCtx factory.SyncContext
 		secret.Data = map[string][]byte{}
 	}
 
+	if c.secretToSave != nil {
+		// Refresh the cached secret from the version just read from the API server
+		// while retaining the pending data produced by the driver.
+		switch {
+		case secret.ResourceVersion == "":
+			// The secret was deleted while a save was pending. Rebuild a clean
+			// object carrying only mutable metadata and pending data so Create
+			// cannot fail validation due to stale UID/DeletionTimestamp/ManagedFields.
+			recreated := secret.DeepCopy()
+			recreated.Type = c.secretToSave.Type
+			if len(c.secretToSave.Labels) > 0 {
+				recreated.Labels = maps.Clone(c.secretToSave.Labels)
+			}
+			if len(c.secretToSave.Annotations) > 0 {
+				recreated.Annotations = maps.Clone(c.secretToSave.Annotations)
+			}
+			if len(c.secretToSave.OwnerReferences) > 0 {
+				recreated.OwnerReferences = append([]metav1.OwnerReference(nil), c.secretToSave.OwnerReferences...)
+			}
+			recreated.Data = make(map[string][]byte, len(c.secretToSave.Data))
+			for key, value := range c.secretToSave.Data {
+				recreated.Data[key] = bytes.Clone(value)
+			}
+			c.secretToSave = recreated
+		case c.secretToSave.ResourceVersion != secret.ResourceVersion:
+			merged := secret.DeepCopy()
+			if merged.Data == nil {
+				merged.Data = map[string][]byte{}
+			}
+			for key, value := range c.secretToSave.Data {
+				merged.Data[key] = value
+			}
+			c.secretToSave = merged
+		}
+	}
+
 	var condToUpdate *metav1.Condition
 	if c.secretToSave == nil {
 		secret, condToUpdate, err = c.driver.Process(ctx, c.controllerName, secret, c.additionalSecretData, syncCtx.Recorder())
@@ -153,6 +192,9 @@ func (c *secretController) sync(ctx context.Context, syncCtx factory.SyncContext
 			}
 		}
 		c.secretToSave = secret
+		// Cache the condition alongside the secret so it survives save retries
+		// (for example a 409 conflict followed by a successful update).
+		c.condToSave = condToUpdate
 	}
 
 	// save the changes into secret
@@ -162,8 +204,10 @@ func (c *secretController) sync(ctx context.Context, syncCtx factory.SyncContext
 
 	syncCtx.Recorder().Eventf(ctx, "SecretSave", "Secret %s/%s for %s is updated",
 		c.SecretNamespace, c.SecretName, c.controllerName)
-	// clean the cached secret.
+	// clean the cached secret and condition only after the save succeeds.
 	c.secretToSave = nil
+	condToUpdate = c.condToSave
+	c.condToSave = nil
 
 	// Update condition after successful secret save
 	if condToUpdate != nil {

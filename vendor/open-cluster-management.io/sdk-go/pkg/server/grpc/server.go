@@ -3,10 +3,8 @@ package grpc
 import (
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"fmt"
 	"net"
-	"os"
 
 	grpcprom "github.com/grpc-ecosystem/go-grpc-middleware/providers/prometheus"
 	"google.golang.org/grpc"
@@ -24,6 +22,7 @@ import (
 	"open-cluster-management.io/sdk-go/pkg/server/grpc/authn"
 	"open-cluster-management.io/sdk-go/pkg/server/grpc/authz"
 	"open-cluster-management.io/sdk-go/pkg/server/grpc/metrics"
+	pbv1 "open-cluster-management.io/sdk-go/pkg/server/grpc/protobuf/v1"
 )
 
 type GRPCServer struct {
@@ -33,6 +32,7 @@ type GRPCServer struct {
 	authenticators    []authn.Authenticator
 	unaryAuthorizers  []authz.UnaryAuthorizer
 	streamAuthorizers []authz.StreamAuthorizer
+	cabundleService   bool
 }
 
 func NewGRPCServer(opt *GRPCServerOptions) *GRPCServer {
@@ -66,9 +66,24 @@ func (b *GRPCServer) WithStreamAuthorizer(authorizer authz.StreamAuthorizer) *GR
 	return b
 }
 
+func (b *GRPCServer) WithCABundleService() *GRPCServer {
+	b.cabundleService = true
+	return b
+}
+
 func (b *GRPCServer) Run(ctx context.Context) error {
 	if err := b.options.Validate(); err != nil {
 		return err
+	}
+
+	serverCAFile := b.options.ServerCABundleFile
+	if b.cabundleService {
+		if serverCAFile == "" {
+			serverCAFile = b.options.ClientCAFile
+		}
+		if serverCAFile == "" {
+			return fmt.Errorf("server CA bundle file is not configured")
+		}
 	}
 
 	var grpcServerOptions []grpc.ServerOption
@@ -88,6 +103,9 @@ func (b *GRPCServer) Run(ctx context.Context) error {
 		Timeout:          b.options.ServerPingTimeout,
 	}))
 
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	// Set textlogger with verbosity level 4 for controller-runtime logging
 	log.SetLogger(textlogger.NewLogger(textlogger.NewConfig(textlogger.Verbosity(4))))
 	// Serve with TLS - use certwatcher for dynamic certificate reloading
@@ -101,8 +119,8 @@ func (b *GRPCServer) Run(ctx context.Context) error {
 
 	// This uses fsnotify for immediate detection + polling fallback
 	go func() {
-		if err := certWatcher.Start(ctx); err != nil {
-			klog.FromContext(ctx).Error(err, "Certificate watcher stopped")
+		if err := certWatcher.Start(runCtx); err != nil {
+			klog.FromContext(runCtx).Error(err, "Certificate watcher stopped")
 		}
 	}()
 
@@ -125,17 +143,21 @@ func (b *GRPCServer) Run(ctx context.Context) error {
 		tlsConfig.CurvePreferences = b.options.curveIDs
 	}
 
+	var clientCAWatcher *CABundleWatcher
 	if b.options.ClientCAFile != "" {
-		certPool := x509.NewCertPool()
-		caPEM, err := os.ReadFile(b.options.ClientCAFile)
+		clientCAWatcher, err = NewCABundleWatcher(runCtx, b.options.ClientCAFile, b.options.CertWatchInterval)
 		if err != nil {
-			return fmt.Errorf("failed to read server client CA file: %v", err)
+			return fmt.Errorf("failed to create server client CA bundle watcher: %w", err)
 		}
-		if ok := certPool.AppendCertsFromPEM(caPEM); !ok {
-			return fmt.Errorf("failed to append server client CA to cert pool")
-		}
-		tlsConfig.ClientCAs = certPool
+		tlsConfig.ClientCAs = clientCAWatcher.CertPool()
 		tlsConfig.ClientAuth = tls.VerifyClientCertIfGiven
+
+		baseTLSConfig := tlsConfig.Clone()
+		tlsConfig.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) {
+			cfg := baseTLSConfig.Clone()
+			cfg.ClientCAs = clientCAWatcher.CertPool()
+			return cfg, nil
+		}
 	}
 
 	grpcServerOptions = append(grpcServerOptions, grpc.Creds(credentials.NewTLS(tlsConfig)))
@@ -164,6 +186,16 @@ func (b *GRPCServer) Run(ctx context.Context) error {
 		))
 
 	grpcServer := grpc.NewServer(grpcServerOptions...)
+	if b.cabundleService {
+		serverCAWatcher := clientCAWatcher
+		if serverCAFile != b.options.ClientCAFile {
+			serverCAWatcher, err = NewCABundleWatcher(runCtx, serverCAFile, b.options.CertWatchInterval)
+			if err != nil {
+				return fmt.Errorf("failed to create server CA bundle watcher: %w", err)
+			}
+		}
+		pbv1.RegisterCABundleServiceServer(grpcServer, &cabundleService{watcher: serverCAWatcher})
+	}
 	// register all the general grpc server metrics
 	metrics.RegisterGRPCMetrics(promMiddleware, b.extraMetrics...)
 	// initialize grpc server metrics with appropriate value.

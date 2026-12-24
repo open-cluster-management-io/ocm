@@ -1,10 +1,10 @@
 package certrotation
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
 	"fmt"
-	"reflect"
 
 	"open-cluster-management.io/sdk-go/pkg/helpers"
 
@@ -26,20 +26,24 @@ type CABundleRotation struct {
 	Client    corev1client.ConfigMapsGetter
 }
 
-func (c CABundleRotation) EnsureConfigMapCABundle(signingCertKeyPair *crypto.CA) ([]*x509.Certificate, error) {
-	// by this point we have current signing cert/key pair.  We now need to make sure that the
-	// ca-bundle configmap has this cert and doesn't have any expired certs
+// EnsureConfigMapCABundleCerts reconciles all active signing CA certificates into the CA bundle
+// ConfigMap in a single write when the bundle changes.
+func (c CABundleRotation) EnsureConfigMapCABundleCerts(signingCerts ...*x509.Certificate) ([]*x509.Certificate, error) {
 	originalCABundleConfigMap, err := c.Lister.ConfigMaps(c.Namespace).Get(c.Name)
 	if err != nil && !apierrors.IsNotFound(err) {
 		return nil, err
 	}
 	caBundleConfigMap := originalCABundleConfigMap.DeepCopy()
 	if apierrors.IsNotFound(err) {
-		// create an empty one
 		caBundleConfigMap = &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: c.Namespace, Name: c.Name}}
 	}
-	if _, err = manageCABundleConfigMap(caBundleConfigMap, signingCertKeyPair.Config.Certs[0]); err != nil {
+
+	if _, err = manageCABundleConfigMapCerts(caBundleConfigMap, signingCerts...); err != nil {
 		return nil, err
+	}
+	if len(caBundleConfigMap.Data["ca-bundle.crt"]) == 0 {
+		return nil, fmt.Errorf("configmap/%s -n%s missing ca-bundle.crt",
+			caBundleConfigMap.Name, caBundleConfigMap.Namespace)
 	}
 	if originalCABundleConfigMap == nil ||
 		originalCABundleConfigMap.Data == nil ||
@@ -64,10 +68,14 @@ func (c CABundleRotation) EnsureConfigMapCABundle(signingCertKeyPair *crypto.CA)
 	return certificates, nil
 }
 
-// manageCABundleConfigMap adds the new certificate to the list of cabundles, eliminates duplicates,
-// and prunes the list of expired certs to trust as signers
-func manageCABundleConfigMap(
-	caBundleConfigMap *corev1.ConfigMap, currentSigner *x509.Certificate) ([]*x509.Certificate, error) {
+func (c CABundleRotation) EnsureConfigMapCABundle(signingCertKeyPair *crypto.CA) ([]*x509.Certificate, error) {
+	return c.EnsureConfigMapCABundleCerts(signingCertKeyPair.Config.Certs[0])
+}
+
+func manageCABundleConfigMapCerts(
+	caBundleConfigMap *corev1.ConfigMap,
+	signingCerts ...*x509.Certificate,
+) ([]*x509.Certificate, error) {
 	if caBundleConfigMap.Data == nil {
 		caBundleConfigMap.Data = map[string]string{}
 	}
@@ -81,15 +89,21 @@ func manageCABundleConfigMap(
 			return nil, err
 		}
 	}
-	certificates = append([]*x509.Certificate{currentSigner}, certificates...)
+	providedCertificates := make([]*x509.Certificate, 0, len(signingCerts))
+	for _, signingCert := range signingCerts {
+		if signingCert != nil {
+			providedCertificates = append(providedCertificates, signingCert)
+		}
+	}
+	certificates = append(providedCertificates, certificates...)
 	certificates = crypto.FilterExpiredCerts(certificates...)
 
-	finalCertificates := []*x509.Certificate{}
+	finalCertificates := make([]*x509.Certificate, 0, len(certificates))
 	// now check for duplicates. n^2, but super simple
 	for i := range certificates {
 		found := false
 		for j := range finalCertificates {
-			if reflect.DeepEqual(certificates[i].Raw, finalCertificates[j].Raw) {
+			if bytes.Equal(certificates[i].Raw, finalCertificates[j].Raw) {
 				found = true
 				break
 			}
