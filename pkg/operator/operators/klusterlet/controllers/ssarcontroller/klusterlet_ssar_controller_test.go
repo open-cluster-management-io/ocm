@@ -133,6 +133,15 @@ func newTestController(t *testing.T, klusterlet *operatorapiv1.Klusterlet, objec
 }
 
 func TestSSARInformerEvents(t *testing.T) {
+	t.Run("unset interval", func(t *testing.T) {
+		testSSARInformerEvents(t, 0, 5*time.Minute)
+	})
+	t.Run("custom interval", func(t *testing.T) {
+		testSSARInformerEvents(t, 2*time.Minute, 2*time.Minute)
+	})
+}
+
+func testSSARInformerEvents(t *testing.T, interval, wantDelay time.Duration) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
@@ -149,7 +158,7 @@ func TestSSARInformerEvents(t *testing.T) {
 				helpers.HubKubeConfig:             secrets,
 				helpers.BootstrapHubKubeConfig:    secrets,
 				helpers.ExternalManagedKubeConfig: secrets,
-			}, 30*time.Minute)
+			}, interval)
 		queue := controller.SyncContext().Queue()
 		defer queue.ShutDown()
 
@@ -192,6 +201,17 @@ func TestSSARInformerEvents(t *testing.T) {
 			t.Fatal(err)
 		}
 		expectQueued()
+
+		// Callers that bypass the CLI leave the interval unset. A zero delay
+		// would continuously requeue the key while the kubeconfig is missing.
+		recorder := &requeueRecorder{}
+		if err := controller.Sync(ctx, recorder, klusterlet.Name); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if recorder.delay != wantDelay {
+			t.Errorf("requeue delay = %v, want %v", recorder.delay, wantDelay)
+		}
 	})
 }
 
