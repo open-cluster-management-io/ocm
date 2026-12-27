@@ -709,6 +709,45 @@ spec:
                 - group
                 - resource
                 x-kubernetes-list-type: map
+              dependencies:
+                description: |-
+                  dependencies lists the add-ons that this add-on depends on. Dependencies affect
+                  the status conditions of the add-on only; an unsatisfied dependency does not
+                  block or undo its installation.
+                items:
+                  description: AddOnDependency is a dependency of an add-on on another
+                    add-on.
+                  properties:
+                    message:
+                      description: |-
+                        message describes the impact of this dependency not being satisfied. It is
+                        added to the message of the Degraded condition, for example
+                        "Token-based access to managed clusters is unavailable".
+                      maxLength: 1024
+                      type: string
+                    name:
+                      description: name is the name of the ClusterManagementAddOn
+                        this add-on depends on.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    type:
+                      default: Required
+                      description: |-
+                        type is how the add-on is affected when this dependency is not satisfied.
+                        Required, the default, marks the add-on unavailable; Optional marks it
+                        degraded only.
+                      enum:
+                      - Required
+                      - Optional
+                      type: string
+                  required:
+                  - name
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               hostedModeAutoDiscovery:
                 description: |-
                   hostedModeAutoDiscovery, when its mode is set to Enable, lets ManagedClusterAddOns of this

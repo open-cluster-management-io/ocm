@@ -38,8 +38,10 @@ type AddOnTemplateSpec struct {
 	AddonName string `json:"addonName"`
 
 	// agentSpec describes what/how the kubernetes resources of the addon agent to be deployed on a managed cluster.
+	// manifestConfigs in agentSpec must not set expectedOwner.adoptionPolicy to AdoptIfUnannotated.
 	// +kubebuilder:validation:Required
 	// +required
+	// +kubebuilder:validation:XValidation:rule="!has(self.manifestConfigs) || self.manifestConfigs.all(c, !has(c.expectedOwner) || !has(c.expectedOwner.adoptionPolicy) || c.expectedOwner.adoptionPolicy != 'AdoptIfUnannotated')",message="adoptionPolicy AdoptIfUnannotated is not supported in AddOnTemplate"
 	AgentSpec work.ManifestWorkSpec `json:"agentSpec"`
 
 	// registration holds the registration configuration for the addon

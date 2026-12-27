@@ -215,6 +215,57 @@ spec:
                       x-kubernetes-list-map-keys:
                       - condition
                       x-kubernetes-list-type: map
+                    expectedOwner:
+                      description: |-
+                        ExpectedOwner makes the work agent check the owner annotation on the live object
+                        before it applies the manifest, takes ownership of it, or deletes it.
+                        During apply, an object whose annotation is missing or has another value, including an
+                        empty value, is left unchanged and reported with the HostingResourceConflict reason,
+                        unless AdoptionPolicy allows the object to be adopted.
+                        During finalization, an object whose annotation does not match, or whose UID differs from
+                        the tracked UID, is preserved; only this Work's owner reference may be removed from it.
+                        Finalization never creates or adopts an object, whatever the AdoptionPolicy.
+                        ResourceIdentifier must name exactly one object when this is set; wildcards in name or
+                        namespace are not supported with this field.
+                        It requires the ManifestWorkExpectedOwner feature gate on the work agent; a work agent
+                        without it ignores this field. Before a consumer relies on these checks, it must see the
+                        HostingResourceClaimSupported condition as described in the ManifestWork status conditions.
+                      properties:
+                        adoptionPolicy:
+                          default: None
+                          description: |-
+                            AdoptionPolicy defines what the work agent does with an existing object that has no
+                            owner annotation. An annotation with another value, including an empty value, is never
+                            adopted. None leaves the object unchanged and reports a conflict.
+                            AdoptIfUnannotated sets the annotation to Value on an object whose UID this Work does not
+                            track yet. If the annotation is later removed from a tracked object, the object is
+                            reported as a conflict and is not adopted again.
+                            AdoptIfUnannotated is only allowed for namespaces. It is meant for the runtime Namespace
+                            that the addon framework generates for a hosted addon instance; addon-supplied manifests
+                            must not use it, and AddOnTemplate rejects it.
+                          enum:
+                          - None
+                          - AdoptIfUnannotated
+                          type: string
+                        annotationKey:
+                          allOf:
+                          - pattern: ^[^/]{1,253}(/|$)
+                          - pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$
+                          description: |-
+                            AnnotationKey is the annotation that records the owner on the object. It must be a valid
+                            Kubernetes annotation key: an optional DNS subdomain prefix and "/", followed by a name of
+                            at most 63 characters.
+                          maxLength: 317
+                          minLength: 1
+                          type: string
+                        value:
+                          description: Value is the expected value of the annotation.
+                          minLength: 1
+                          type: string
+                      required:
+                      - annotationKey
+                      - value
+                      type: object
                     feedbackRules:
                       description: |-
                         FeedbackRules defines what resource status field should be returned. If it is not set or empty,
@@ -392,6 +443,20 @@ spec:
                   required:
                   - resourceIdentifier
                   type: object
+                  x-kubernetes-validations:
+                  - message: expectedOwner requires a resourceIdentifier with a resource
+                      and a name that are not empty or "*"
+                    rule: '!has(self.expectedOwner) || (self.resourceIdentifier.resource
+                      != "" && self.resourceIdentifier.resource != ''*'' && self.resourceIdentifier.name
+                      != "" && self.resourceIdentifier.name != ''*'')'
+                  - message: adoptionPolicy AdoptIfUnannotated is only allowed for
+                      namespaces, in the core group and with an empty namespace field
+                    rule: '!has(self.expectedOwner) || !has(self.expectedOwner.adoptionPolicy)
+                      || self.expectedOwner.adoptionPolicy != ''AdoptIfUnannotated''
+                      || ((!has(self.resourceIdentifier.group) || self.resourceIdentifier.group
+                      == "") && self.resourceIdentifier.resource == ''namespaces''
+                      && (!has(self.resourceIdentifier.__namespace__) || self.resourceIdentifier.__namespace__
+                      == ""))'
                 type: array
               workload:
                 description: workload represents the manifest workload to be deployed
@@ -421,6 +486,11 @@ spec:
                   3. Available represents workload in ManifestWork exists on the managed cluster.
                   4. Degraded represents the current state of workload does not match the desired
                   state for a certain period.
+                  5. HostingResourceClaimSupported indicates that the work agent supports expectedOwner
+                  checks during both apply and finalization, including persistence of expectedOwner on
+                  AppliedManifestWork. Consumers must verify that status is True, reason is
+                  ExpectedOwnerChecksSupported, and observedGeneration matches the current ManifestWork
+                  generation. A condition of this type generated by conditionRules does not establish support.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.

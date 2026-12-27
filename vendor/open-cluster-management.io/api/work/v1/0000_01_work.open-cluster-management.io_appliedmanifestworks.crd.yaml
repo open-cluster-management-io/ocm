@@ -77,6 +77,47 @@ spec:
                     AppliedManifestResourceMeta represents the group, version, resource, name and namespace of a resource.
                     Since these resources have been created, they must have valid group, version, resource, namespace, and name.
                   properties:
+                    expectedOwner:
+                      description: |-
+                        ExpectedOwner is copied from the manifest config by the work agent, so the owner can
+                        still be checked when the resource is deleted after the ManifestWork is gone.
+                        UID is required when this is set.
+                      properties:
+                        adoptionPolicy:
+                          default: None
+                          description: |-
+                            AdoptionPolicy defines what the work agent does with an existing object that has no
+                            owner annotation. An annotation with another value, including an empty value, is never
+                            adopted. None leaves the object unchanged and reports a conflict.
+                            AdoptIfUnannotated sets the annotation to Value on an object whose UID this Work does not
+                            track yet. If the annotation is later removed from a tracked object, the object is
+                            reported as a conflict and is not adopted again.
+                            AdoptIfUnannotated is only allowed for namespaces. It is meant for the runtime Namespace
+                            that the addon framework generates for a hosted addon instance; addon-supplied manifests
+                            must not use it, and AddOnTemplate rejects it.
+                          enum:
+                          - None
+                          - AdoptIfUnannotated
+                          type: string
+                        annotationKey:
+                          allOf:
+                          - pattern: ^[^/]{1,253}(/|$)
+                          - pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$
+                          description: |-
+                            AnnotationKey is the annotation that records the owner on the object. It must be a valid
+                            Kubernetes annotation key: an optional DNS subdomain prefix and "/", followed by a name of
+                            at most 63 characters.
+                          maxLength: 317
+                          minLength: 1
+                          type: string
+                        value:
+                          description: Value is the expected value of the annotation.
+                          minLength: 1
+                          type: string
+                      required:
+                      - annotationKey
+                      - value
+                      type: object
                     group:
                       description: |-
                         Group is the API Group of the Kubernetes resource,
@@ -96,8 +137,9 @@ spec:
                       type: string
                     uid:
                       description: |-
-                        UID is set on successful deletion of the Kubernetes resource by controller. The
-                        resource might be still visible on the managed cluster after this field is set.
+                        UID is the UID of the applied Kubernetes resource. The work agent records it when it
+                        reconciles the ManifestWork, and uses it to tell the applied object apart from a
+                        different object created later with the same name.
                         It is not directly settable by a client.
                       type: string
                     version:
@@ -108,6 +150,22 @@ spec:
                   - resource
                   - version
                   type: object
+                  x-kubernetes-validations:
+                  - message: expectedOwner requires a uid
+                    rule: '!has(self.expectedOwner) || (has(self.uid) && self.uid
+                      != "")'
+                  - message: expectedOwner requires a resource and a name that are
+                      not empty or "*"
+                    rule: '!has(self.expectedOwner) || (self.resource != "" && self.resource
+                      != ''*'' && self.name != "" && self.name != ''*'')'
+                  - message: adoptionPolicy AdoptIfUnannotated is only allowed for
+                      namespaces, in the core group v1 and with an empty namespace
+                      field
+                    rule: '!has(self.expectedOwner) || !has(self.expectedOwner.adoptionPolicy)
+                      || self.expectedOwner.adoptionPolicy != ''AdoptIfUnannotated''
+                      || ((!has(self.group) || self.group == "") && self.version ==
+                      ''v1'' && self.resource == ''namespaces'' && (!has(self.__namespace__)
+                      || self.__namespace__ == ""))'
                 type: array
               evictionStartTime:
                 description: |-

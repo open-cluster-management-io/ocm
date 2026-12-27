@@ -88,6 +88,10 @@ const (
 	// for ManifestWork resource apply results.
 	ManifestWorkApplyMetrics featuregate.Feature = "ManifestWorkApplyMetrics"
 
+	// ManifestWorkExpectedOwner makes the work agent in the spoke cluster check the expectedOwner
+	// of a manifest before it applies, takes ownership of, or deletes the object.
+	ManifestWorkExpectedOwner featuregate.Feature = "ManifestWorkExpectedOwner"
+
 	// ResourceCleanup will start gc controller to clean up resources in cluster ns after cluster is deleted.
 	ResourceCleanup featuregate.Feature = "ResourceCleanup"
 
@@ -168,8 +172,9 @@ var DefaultHubWorkFeatureGates = map[featuregate.Feature]featuregate.FeatureSpec
 // DefaultSpokeWorkFeatureGates consists of all known ocm work feature keys for work agent.
 // To add a new feature, define a key for it above and add it here.
 var DefaultSpokeWorkFeatureGates = map[featuregate.Feature]featuregate.FeatureSpec{
-	ExecutorValidatingCaches: {Default: false, PreRelease: featuregate.Alpha},
-	RawFeedbackJsonString:    {Default: false, PreRelease: featuregate.Alpha},
-	ManifestWorkApplyLogs:    {Default: false, PreRelease: featuregate.Alpha},
-	ManifestWorkApplyMetrics: {Default: false, PreRelease: featuregate.Alpha},
+	ExecutorValidatingCaches:  {Default: false, PreRelease: featuregate.Alpha},
+	RawFeedbackJsonString:     {Default: false, PreRelease: featuregate.Alpha},
+	ManifestWorkApplyLogs:     {Default: false, PreRelease: featuregate.Alpha},
+	ManifestWorkApplyMetrics:  {Default: false, PreRelease: featuregate.Alpha},
+	ManifestWorkExpectedOwner: {Default: false, PreRelease: featuregate.Alpha},
 }
