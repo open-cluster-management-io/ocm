@@ -2,6 +2,7 @@ package spoke
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/spf13/cobra"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -12,6 +13,7 @@ import (
 	commonoptions "open-cluster-management.io/ocm/pkg/common/options"
 	"open-cluster-management.io/ocm/pkg/features"
 	"open-cluster-management.io/ocm/pkg/operator/operators/klusterlet"
+	"open-cluster-management.io/ocm/pkg/operator/operators/klusterlet/controllers/ssarcontroller"
 	registration "open-cluster-management.io/ocm/pkg/registration/spoke"
 	singletonspoke "open-cluster-management.io/ocm/pkg/singleton/spoke"
 	"open-cluster-management.io/ocm/pkg/version"
@@ -48,6 +50,14 @@ func NewKlusterletOperatorCmd() *cobra.Command {
 
 	flags.BoolVar(&klOptions.EnableSyncLabels, "enable-sync-labels", false,
 		"If set, will sync the labels of Klusterlet CR to all agent resources")
+	flags.DurationVar(&klOptions.HubKubeConfigCheckInterval, "hub-kubeconfig-check-interval", ssarcontroller.DefaultHubKubeConfigCheckInterval,
+		"Interval between successful hub kubeconfig permission checks. Klusterlet and kubeconfig Secret changes trigger immediate checks.")
+	cmd.PreRunE = func(_ *cobra.Command, _ []string) error {
+		if klOptions.HubKubeConfigCheckInterval <= 0 {
+			return fmt.Errorf("--hub-kubeconfig-check-interval must be positive")
+		}
+		return nil
+	}
 
 	opts.AddFlags(flags)
 	// The klusterlet operator does not receive --tls-min-version /

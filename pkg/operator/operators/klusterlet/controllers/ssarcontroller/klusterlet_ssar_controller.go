@@ -12,6 +12,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	coreinformer "k8s.io/client-go/informers/core/v1"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
 	operatorv1client "open-cluster-management.io/api/client/operator/clientset/versioned/typed/operator/v1"
@@ -27,11 +28,15 @@ import (
 	"open-cluster-management.io/ocm/pkg/operator/helpers"
 )
 
+// DefaultHubKubeConfigCheckInterval preserves the operator's five-minute permission checks.
+const DefaultHubKubeConfigCheckInterval = 5 * time.Minute
+
 // SSARReSyncTime is exposed so that integration tests can crank up the controller sync speed.
 var SSARReSyncTime = 30 * time.Second
 
 type ssarController struct {
 	kubeClient       kubernetes.Interface
+	checkInterval    time.Duration
 	secretInformers  map[string]coreinformer.SecretInformer
 	patcher          patcher.Patcher[*operatorapiv1.Klusterlet, operatorapiv1.KlusterletSpec, operatorapiv1.KlusterletStatus]
 	klusterletLister operatorlister.KlusterletLister
@@ -43,14 +48,27 @@ type klusterletLocker struct {
 	klusterletInChecking map[string]struct{}
 }
 
+// The shared informers also serve other controllers. Only the SSAR controller
+// schedules its own checks so that their five-minute resyncs cannot trigger a hub request.
+type changeOnlyInformer struct{ cache.SharedInformer }
+
+func (i changeOnlyInformer) AddEventHandler(handler cache.ResourceEventHandler) (cache.ResourceEventHandlerRegistration, error) {
+	return i.AddEventHandlerWithResyncPeriod(handler, 0)
+}
+
 func NewKlusterletSSARController(
 	kubeClient kubernetes.Interface,
 	klusterletClient operatorv1client.KlusterletInterface,
 	klusterletInformer operatorinformer.KlusterletInformer,
 	secretInformers map[string]coreinformer.SecretInformer,
+	checkInterval time.Duration,
 ) factory.Controller {
+	if checkInterval <= 0 {
+		checkInterval = DefaultHubKubeConfigCheckInterval
+	}
 	controller := &ssarController{
-		kubeClient: kubeClient,
+		kubeClient:    kubeClient,
+		checkInterval: checkInterval,
 		patcher: patcher.NewPatcher[
 			*operatorapiv1.Klusterlet, operatorapiv1.KlusterletSpec, operatorapiv1.KlusterletStatus](klusterletClient),
 		klusterletLister: klusterletInformer.Lister(),
@@ -62,10 +80,10 @@ func NewKlusterletSSARController(
 
 	return factory.New().WithSync(controller.sync).
 		WithInformersQueueKeysFunc(helpers.KlusterletSecretQueueKeyFunc(controller.klusterletLister),
-			secretInformers[helpers.HubKubeConfig].Informer(),
-			secretInformers[helpers.BootstrapHubKubeConfig].Informer(),
-			secretInformers[helpers.ExternalManagedKubeConfig].Informer()).
-		WithInformersQueueKeysFunc(queue.QueueKeyByMetaName, klusterletInformer.Informer()).
+			changeOnlyInformer{secretInformers[helpers.HubKubeConfig].Informer()},
+			changeOnlyInformer{secretInformers[helpers.BootstrapHubKubeConfig].Informer()},
+			changeOnlyInformer{secretInformers[helpers.ExternalManagedKubeConfig].Informer()}).
+		WithInformersQueueKeysFunc(queue.QueueKeyByMetaName, changeOnlyInformer{klusterletInformer.Informer()}).
 		ToController("KlusterletSSARController")
 }
 
@@ -129,6 +147,14 @@ func (c *ssarController) sync(ctx context.Context, controllerContext factory.Syn
 			klusterlet.Generation,
 			checkHubConfigSecret,
 		)
+
+		// A longer interval must not delay recovery. The queue keeps the earliest
+		// deadline if a more specific retry below requests a shorter delay.
+		interval := c.checkInterval
+		if hubConfigDegradedCondition.Status != metav1.ConditionFalse {
+			interval = min(interval, DefaultHubKubeConfigCheckInterval)
+		}
+		controllerContext.Queue().AddAfter(klusterletName, interval)
 
 		// the hub kubeconfig is functional, the bootstrap kubeconfig check is not needed,
 		// ignore it to avoid sending additional sar requests

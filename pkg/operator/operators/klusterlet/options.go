@@ -33,6 +33,7 @@ type Options struct {
 	DeploymentReplicas            int32
 	DisableAddonNamespace         bool
 	EnableSyncLabels              bool
+	HubKubeConfigCheckInterval    time.Duration
 }
 
 // RunKlusterletOperator starts a new klusterlet operator
@@ -143,6 +144,7 @@ func (o *Options) RunKlusterletOperator(ctx context.Context, controllerContext *
 		operatorClient.OperatorV1().Klusterlets(),
 		operatorInformer.Operator().V1().Klusterlets(),
 		secretInformers,
+		o.HubKubeConfigCheckInterval,
 	)
 
 	statusController := statuscontroller.NewKlusterletStatusController(

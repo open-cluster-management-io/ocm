@@ -62,6 +62,9 @@ type KlusterletChartConfig struct {
 	// EnableSyncLabels is to enable the feature which can sync the labels from klusterlet to all agent resources.
 	EnableSyncLabels bool `json:"enableSyncLabels,omitempty"`
 
+	// HubKubeConfigCheckInterval overrides the operator's default interval for hub permission checks.
+	HubKubeConfigCheckInterval string `json:"hubKubeConfigCheckInterval,omitempty"`
+
 	// BootstrapHubKubeConfig should be the kubeConfig file of the hub cluster via setting --set-file=<the kubeConfig file of hub cluster> optional
 	BootstrapHubKubeConfig string `json:"bootstrapHubKubeConfig,omitempty"`
 

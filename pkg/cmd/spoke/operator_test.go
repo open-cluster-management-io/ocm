@@ -3,6 +3,7 @@ package spoke
 import (
 	"io"
 	"testing"
+	"time"
 
 	"k8s.io/component-base/featuregate"
 
@@ -78,6 +79,35 @@ func TestKlusterletOperatorFlags(t *testing.T) {
 				t.Errorf("Expected flag %q to be int32 type, got %q", flagName, flag.Value.Type())
 			}
 		}
+	}
+}
+
+func TestHubKubeConfigCheckInterval(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  time.Duration
+	}{
+		{"", 5 * time.Minute},
+		{"30m", 30 * time.Minute},
+		{"0", 0},
+		{"-1m", 0},
+	} {
+		t.Run("interval="+tc.value, func(t *testing.T) {
+			cmd := NewKlusterletOperatorCmd()
+			if tc.value != "" {
+				if err := cmd.ParseFlags([]string{"--hub-kubeconfig-check-interval=" + tc.value}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := cmd.PreRunE(cmd, nil); (err != nil) != (tc.want == 0) {
+				t.Fatalf("unexpected validation result: %v", err)
+			}
+			if tc.want != 0 {
+				if got, err := cmd.Flags().GetDuration("hub-kubeconfig-check-interval"); err != nil || got != tc.want {
+					t.Fatalf("got %v, %v, want %v", got, err, tc.want)
+				}
+			}
+		})
 	}
 }
 

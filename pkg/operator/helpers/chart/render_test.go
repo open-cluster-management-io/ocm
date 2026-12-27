@@ -6,6 +6,8 @@ import (
 	"os"
 	"reflect"
 	"regexp"
+	"slices"
+	"strings"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -306,6 +308,7 @@ func TestKlusterletConfig(t *testing.T) {
 				config.Klusterlet.ClusterName = "testCluster"
 				config.Klusterlet.Mode = operatorv1.InstallModeSingleton
 				config.BootstrapHubKubeConfig = "kubeconfig"
+				config.HubKubeConfigCheckInterval = "30m"
 				return config
 			},
 			expectedObjCnt: 7,
@@ -535,6 +538,17 @@ func TestKlusterletConfig(t *testing.T) {
 					}
 					if object.Spec.Template.Spec.Containers[0].Image != fmt.Sprintf("%s/registration-operator:%s", registry, version) {
 						t.Errorf("failed to render operator image")
+					}
+
+					args := object.Spec.Template.Spec.Containers[0].Args
+					const prefix = "--hub-kubeconfig-check-interval="
+					i := slices.IndexFunc(args, func(arg string) bool { return strings.HasPrefix(arg, prefix) })
+					if config.HubKubeConfigCheckInterval == "" {
+						if i >= 0 {
+							t.Errorf("unexpected interval override %q", args[i])
+						}
+					} else if i < 0 || args[i] != prefix+config.HubKubeConfigCheckInterval {
+						t.Errorf("expected interval %q in %v", config.HubKubeConfigCheckInterval, args)
 					}
 
 					if !reflect.DeepEqual(object.Spec.Template.Spec.NodeSelector, config.NodeSelector) {
