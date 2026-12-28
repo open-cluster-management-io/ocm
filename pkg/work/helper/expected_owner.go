@@ -4,11 +4,16 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"k8s.io/apimachinery/pkg/util/validation"
 
+	ocmfeature "open-cluster-management.io/api/feature"
 	workapiv1 "open-cluster-management.io/api/work/v1"
+
+	"open-cluster-management.io/ocm/pkg/features"
 )
 
 // ValidateExpectedOwner rejects an expectedOwner that the ManifestWork or AppliedManifestWork CRD would
@@ -49,39 +54,68 @@ func formatIdentifier(id workapiv1.ResourceIdentifier) string {
 	return fmt.Sprintf("group=%q resource=%q namespace=%q name=%q", id.Group, id.Resource, id.Namespace, id.Name)
 }
 
-// FindExpectedOwner returns the expectedOwner declared for a manifest. Unlike FindManifestConfiguration,
-// it only accepts a config whose resourceIdentifier names exactly one object, and it fails when two
-// matching configs declare different owners, so a wildcard config can never decide the owner.
-// It also fails if ValidateExpectedOwner rejects any config with an expectedOwner, even one that doesn't
-// match this manifest. One invalid config rejects every manifest of the Work, as the webhook does.
-// Otherwise a mistake in the resourceIdentifier would apply the manifest without an ownership check.
-func FindExpectedOwner(resourceMeta workapiv1.ManifestResourceMeta,
-	configs []workapiv1.ManifestConfigOption) (*workapiv1.ExpectedOwner, error) {
-	var found *workapiv1.ExpectedOwner
+// ValidateExpectedOwners rejects manifestConfigs that the work agent can't apply safely: an expectedOwner
+// that ValidateExpectedOwner rejects, and more than one expectedOwner for the same resource. The webhooks and
+// the agent both use it, and one invalid config rejects the whole Work: with a mistake in a resourceIdentifier
+// the intended manifest would otherwise be applied without an ownership check.
+func ValidateExpectedOwners(configs []workapiv1.ManifestConfigOption) error {
+	seen := map[workapiv1.ResourceIdentifier]bool{}
 	for i := range configs {
-		config := &configs[i]
-		if config.ExpectedOwner == nil {
+		owner, id := configs[i].ExpectedOwner, configs[i].ResourceIdentifier
+		if owner == nil {
 			continue
 		}
-		id := config.ResourceIdentifier
-		if err := ValidateExpectedOwner(id, *config.ExpectedOwner); err != nil {
-			return nil, err
+		if err := ValidateExpectedOwner(id, *owner); err != nil {
+			return fmt.Errorf("invalid manifestConfigs: %w", err)
 		}
-		if !resourceMatch(resourceMeta, id) {
+		if seen[id] {
+			return fmt.Errorf("manifestConfigs declare more than one expectedOwner for %s", formatIdentifier(id))
+		}
+		seen[id] = true
+	}
+	return nil
+}
+
+// ExpectedOwnerEnabled reports whether the agent checks expected owners for a Work with these configs.
+func ExpectedOwnerEnabled(configs []workapiv1.ManifestConfigOption) bool {
+	return slices.ContainsFunc(configs, func(config workapiv1.ManifestConfigOption) bool { return config.ExpectedOwner != nil }) &&
+		features.SpokeMutableFeatureGate.Enabled(ocmfeature.ManifestWorkExpectedOwner)
+}
+
+// FindExpectedOwner returns the expectedOwner declared for a manifest, or nil. The configs must have passed
+// ValidateExpectedOwners, so an identifier has no wildcards and at most one config matches.
+func FindExpectedOwner(resourceMeta workapiv1.ManifestResourceMeta, configs []workapiv1.ManifestConfigOption) *workapiv1.ExpectedOwner {
+	for i := range configs {
+		if configs[i].ExpectedOwner == nil || configs[i].ResourceIdentifier != IdentifierOf(resourceMeta) {
 			continue
 		}
-		owner := *config.ExpectedOwner
+		owner := *configs[i].ExpectedOwner
 		if owner.AdoptionPolicy == "" {
 			// The CRD default. Set it here too, so the AppliedManifestWork status matches what the API server stores.
 			owner.AdoptionPolicy = workapiv1.ExpectedOwnerAdoptionPolicyNone
 		}
-		if found != nil && *found != owner {
-			return nil, fmt.Errorf("manifestConfigs declare more than one expectedOwner for %s/%s",
-				id.Namespace, id.Name)
-		}
-		found = &owner
+		return &owner
 	}
-	return found, nil
+	return nil
+}
+
+// IdentifierOf returns the identifier of the resource that a manifest declares.
+func IdentifierOf(resourceMeta workapiv1.ManifestResourceMeta) workapiv1.ResourceIdentifier {
+	return workapiv1.ResourceIdentifier{
+		Group:     resourceMeta.Group,
+		Resource:  resourceMeta.Resource,
+		Namespace: resourceMeta.Namespace,
+		Name:      resourceMeta.Name,
+	}
+}
+
+// Truncate shortens s to at most limit characters, counted like a CRD maxLength. It never splits a UTF-8 rune.
+func Truncate(s string, limit int) string {
+	const suffix = "..."
+	if utf8.RuneCountInString(s) <= limit {
+		return s
+	}
+	return string([]rune(s)[:limit-len(suffix)]) + suffix
 }
 
 // ExpectedOwnerHash is a stable digest of an expected owner, short enough for a field manager name.

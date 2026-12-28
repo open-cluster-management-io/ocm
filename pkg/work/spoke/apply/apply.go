@@ -8,7 +8,6 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 
@@ -47,6 +46,6 @@ func (a *Appliers) GetApplier(strategy workapiv1.UpdateStrategyType) Applier {
 }
 
 // GetExpectedOwnerApplier returns the applier for a manifest that declares an expectedOwner.
-func (a *Appliers) GetExpectedOwnerApplier(expected workapiv1.ExpectedOwner, trackedUID types.UID) Applier {
-	return NewExpectedOwnerApply(a.dynamicClient, expected, trackedUID)
+func (a *Appliers) GetExpectedOwnerApplier(expected workapiv1.ExpectedOwner, record ExpectedOwnerRecord) *ExpectedOwnerApply {
+	return NewExpectedOwnerApply(a.dynamicClient, expected, record)
 }

@@ -17,6 +17,7 @@ import (
 	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
 
+	workv1client "open-cluster-management.io/api/client/work/clientset/versioned/typed/work/v1"
 	ocmfeature "open-cluster-management.io/api/feature"
 	workapiv1 "open-cluster-management.io/api/work/v1"
 	"open-cluster-management.io/sdk-go/pkg/basecontroller/events"
@@ -28,8 +29,13 @@ import (
 	"open-cluster-management.io/ocm/pkg/work/spoke/apply"
 	"open-cluster-management.io/ocm/pkg/work/spoke/auth"
 	"open-cluster-management.io/ocm/pkg/work/spoke/auth/basic"
+	"open-cluster-management.io/ocm/pkg/work/spoke/conditions"
 	workmetrics "open-cluster-management.io/ocm/pkg/work/spoke/controllers/manifestcontroller/metrics"
 )
+
+// maxConditionMessageLength is the maxLength of a condition message in the ManifestWork CRD. The API server rejects
+// the whole status if one message is longer.
+const maxConditionMessageLength = 32768
 
 type applyResult struct {
 	Result runtime.Object
@@ -42,10 +48,6 @@ type applyResult struct {
 	// expectedOwner is set when the manifest declares an expectedOwner and the
 	// ManifestWorkExpectedOwner feature gate is enabled.
 	expectedOwner *workapiv1.ExpectedOwner
-	// expectedOwnerInvalid is set when the expectedOwner of the manifest can't be resolved, because an
-	// expectedOwner config of the Work is invalid or two configs for the manifest disagree, so the
-	// owner is unknown.
-	expectedOwnerInvalid bool
 }
 
 // resourceApplyOrder defines the priority rank for applying resources by kind.
@@ -110,10 +112,11 @@ var resourceApplyOrder = map[string]int{
 }
 
 type manifestworkReconciler struct {
-	restMapper     meta.RESTMapper
-	appliers       *apply.Appliers
-	validator      auth.ExecutorValidator
-	hubClusterName string
+	restMapper                meta.RESTMapper
+	appliers                  *apply.Appliers
+	validator                 auth.ExecutorValidator
+	hubClusterName            string
+	appliedManifestWorkClient workv1client.AppliedManifestWorkInterface
 }
 
 func (m *manifestworkReconciler) reconcile(
@@ -147,23 +150,26 @@ func (m *manifestworkReconciler) reconcile(
 		emitApplyRollup(ctx, wm, flowSpokeApply, len(manifestWork.Spec.Workload.Manifests), nil)
 	}
 
-	// UIDs this Work already tracks, used to adopt an unannotated Namespace at most once. Each attempt
-	// below adds the objects it found or made owned, so a retry doesn't adopt the same UID again.
-	trackedUIDs := make(map[workapiv1.ResourceIdentifier]types.UID, len(appliedManifestWork.Status.AppliedResources))
-	for _, resource := range appliedManifestWork.Status.AppliedResources {
-		trackedUIDs[resource.ResourceIdentifier] = types.UID(resource.UID)
-	}
-
 	var errs []error
 	// Apply resources on spoke cluster.
 	resourceResults := make([]applyResult, len(manifestWork.Spec.Workload.Manifests))
+	var invalidOwners error
+	if helper.ExpectedOwnerEnabled(manifestWork.Spec.ManifestConfigs) {
+		invalidOwners = helper.ValidateExpectedOwners(manifestWork.Spec.ManifestConfigs)
+	}
 	// A line is emitted per resource apply attempt from inside this retry loop, not once after the
 	// loop settles, so the timestamp is when the hub change first reached this cluster — that is what
 	// the hub->spoke latency is calculated from. One line per manifestwork resource apply attempt,
 	// plus the work-level line at the end of a successful apply.
 	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		if invalidOwners != nil {
+			resourceResults = m.rejectManifests(manifestWork.Spec.Workload.Manifests, invalidOwners)
+			return nil
+		}
+
 		resourceResults = m.applyManifests(
-			ctx, manifestWork.Spec.Workload.Manifests, manifestWork.Spec, manifestWork.Status, controllerContext.Recorder(), *owner, wm, logApply, emitRollup, trackedUIDs, resourceResults)
+			ctx, manifestWork.Spec.Workload.Manifests, manifestWork.Spec, manifestWork.Status, controllerContext.Recorder(), *owner, wm, logApply, emitRollup,
+			appliedManifestWork, resourceResults)
 
 		for _, result := range resourceResults {
 			if apierrors.IsConflict(result.Error) {
@@ -210,6 +216,7 @@ func (m *manifestworkReconciler) reconcile(
 	}
 	manifestWork.Status.ResourceStatus.Manifests = helper.MergeManifestConditions(
 		manifestWork.Status.ResourceStatus.Manifests, newManifestConditions)
+	clearUnverifiedStatus(&manifestWork.Status, resourceResults, invalidOwners != nil)
 	// handle condition type Applied
 	// #1: Applied - work status condition (with type Applied) is applied if all manifest conditions (with type Applied) are applied
 	if inCondition, exists := allInCondition(workapiv1.ManifestApplied, newManifestConditions); exists {
@@ -310,7 +317,7 @@ func (m *manifestworkReconciler) applyManifests(
 	wm workMeta,
 	logApply bool,
 	firstApply bool,
-	trackedUIDs map[workapiv1.ResourceIdentifier]types.UID,
+	appliedWork *workapiv1.AppliedManifestWork,
 	existingResults []applyResult) []applyResult {
 
 	ordered := m.parseAndSortManifests(manifests)
@@ -326,17 +333,43 @@ func (m *manifestworkReconciler) applyManifests(
 				workmetrics.ResourceApplyTotal.WithLabelValues(outcomeFailed).Inc()
 			}
 		} else {
-			result := m.applyOneManifest(ctx, om, workSpec, workStatus, recorder, owner, wm, logApply, firstApply, trackedUIDs)
-			// A retry in this pass can fail before it reads the object. Keep the object that an
-			// earlier attempt checked, so its UID is still tracked for cleanup.
-			if result.expectedOwner != nil && result.Error != nil && result.Result == nil {
-				result.Result = existingResults[om.specIndex].Result
-			}
-			existingResults[om.specIndex] = result
+			existingResults[om.specIndex] = m.applyOneManifest(ctx, om, workSpec, workStatus, recorder, owner, wm, logApply, firstApply, appliedWork)
 		}
 	}
 
 	return existingResults
+}
+
+func recordFailedApply() {
+	if features.SpokeMutableFeatureGate.Enabled(ocmfeature.ManifestWorkApplyMetrics) {
+		workmetrics.ResourceApplyTotal.WithLabelValues(outcomeFailed).Inc()
+	}
+}
+
+// rejectManifests fails every manifest of a Work without applying any of them.
+func (m *manifestworkReconciler) rejectManifests(manifests []workapiv1.Manifest, err error) []applyResult {
+	results := make([]applyResult, len(manifests))
+	for _, om := range m.parseAndSortManifests(manifests) {
+		results[om.specIndex] = applyResult{resourceMeta: om.resourceMeta, Error: err}
+		recordFailedApply()
+	}
+	return results
+}
+
+// clearUnverifiedStatus drops the status that was read from a live object before its ownership check failed. The
+// results are in the order of the manifests in the status.
+func clearUnverifiedStatus(status *workapiv1.ManifestWorkStatus, results []applyResult, invalidOwners bool) {
+	failed := false
+	for i, result := range results {
+		var conflict *apply.ExpectedOwnerConflictError
+		if invalidOwners || errors.As(result.Error, &conflict) {
+			conditions.ClearUnverifiedStatus(&status.ResourceStatus.Manifests[i])
+			failed = true
+		}
+	}
+	if failed {
+		conditions.RemoveWorkRuleConditions(&status.Conditions)
+	}
 }
 
 func (m *manifestworkReconciler) applyOneManifest(
@@ -349,23 +382,26 @@ func (m *manifestworkReconciler) applyOneManifest(
 	wm workMeta,
 	logApply bool,
 	firstApply bool,
-	trackedUIDs map[workapiv1.ResourceIdentifier]types.UID) applyResult {
+	appliedWork *workapiv1.AppliedManifestWork) applyResult {
 	logger := klog.FromContext(ctx)
 	result := applyResult{resourceMeta: om.resourceMeta}
 
-	// Resolve the expected owner first: the AppliedManifestWork reconciler uses it to decide which
-	// UID to track, even when this manifest is not applied in this pass.
-	if features.SpokeMutableFeatureGate.Enabled(ocmfeature.ManifestWorkExpectedOwner) {
-		expectedOwner, err := helper.FindExpectedOwner(om.resourceMeta, workSpec.ManifestConfigs)
-		if err != nil {
-			result.Error = err
-			result.expectedOwnerInvalid = true
-			if features.SpokeMutableFeatureGate.Enabled(ocmfeature.ManifestWorkApplyMetrics) {
-				workmetrics.ResourceApplyTotal.WithLabelValues(outcomeFailed).Inc()
-			}
-			return result
+	// find update strategy option.
+	option := helper.FindManifestConfiguration(om.resourceMeta, workSpec.ManifestConfigs)
+	// strategy is updated by default
+	strategy := workapiv1.UpdateStrategy{Type: workapiv1.UpdateStrategyTypeUpdate}
+	if option != nil && option.UpdateStrategy != nil {
+		strategy = *option.UpdateStrategy
+	}
+
+	// ReadOnly writes nothing, so it needs no ownership check.
+	var ownerApplier *apply.ExpectedOwnerApply
+	if helper.ExpectedOwnerEnabled(workSpec.ManifestConfigs) {
+		result.expectedOwner = helper.FindExpectedOwner(om.resourceMeta, workSpec.ManifestConfigs)
+		if result.expectedOwner != nil && strategy.Type != workapiv1.UpdateStrategyTypeReadOnly {
+			ownerApplier = m.appliers.GetExpectedOwnerApplier(*result.expectedOwner,
+				newExpectedOwnerRecord(m.appliedManifestWorkClient, appliedWork, om.resourceMeta, result.expectedOwner))
 		}
-		result.expectedOwner = expectedOwner
 	}
 
 	// ignore the required object UID to avoid UID precondition failed error
@@ -378,6 +414,14 @@ func (m *manifestworkReconciler) applyOneManifest(
 	manifestCondition := helper.FindManifestCondition(om.resourceMeta, workStatus.ResourceStatus.Manifests)
 	if manifestCondition != nil {
 		if meta.IsStatusConditionTrue(manifestCondition.Conditions, workapiv1.ManifestComplete) {
+			if ownerApplier != nil {
+				// The object can have a new owner since the manifest completed.
+				if err := ownerApplier.CheckLive(ctx, om.gvr, om.resourceMeta.Namespace, om.resourceMeta.Name); err != nil {
+					result.Error = err
+					recordFailedApply()
+					return result
+				}
+			}
 			result.Result = om.obj
 			return result
 		}
@@ -399,36 +443,12 @@ func (m *manifestworkReconciler) applyOneManifest(
 	// compute required ownerrefs based on delete option
 	requiredOwner := manageOwnerRef(ownedByTheWork, owner)
 
-	// find update strategy option.
-	option := helper.FindManifestConfiguration(om.resourceMeta, workSpec.ManifestConfigs)
-	// strategy is updated by default
-	strategy := workapiv1.UpdateStrategy{Type: workapiv1.UpdateStrategyTypeUpdate}
-	if option != nil && option.UpdateStrategy != nil {
-		strategy = *option.UpdateStrategy
-	}
-
 	result.strategy = strategy.Type
 	applier := m.appliers.GetApplier(strategy.Type)
-	// ReadOnly writes nothing, so it needs no ownership check.
-	checksOwner := result.expectedOwner != nil && strategy.Type != workapiv1.UpdateStrategyTypeReadOnly
-	id := workapiv1.ResourceIdentifier{
-		Group:     om.resourceMeta.Group,
-		Resource:  om.resourceMeta.Resource,
-		Namespace: om.resourceMeta.Namespace,
-		Name:      om.resourceMeta.Name,
-	}
-	if checksOwner {
-		applier = m.appliers.GetExpectedOwnerApplier(*result.expectedOwner, trackedUIDs[id])
+	if ownerApplier != nil {
+		applier = ownerApplier
 	}
 	result.Result, result.Error = applier.Apply(ctx, om.gvr, om.obj, requiredOwner, option, recorder)
-	if checksOwner && result.Result != nil {
-		// An object returned without the expected annotation was not adopted, for example because the
-		// adoption patch hit a conflict. Leave it out, so a retry can still adopt it.
-		if live, err := meta.Accessor(result.Result); err == nil &&
-			live.GetAnnotations()[result.expectedOwner.AnnotationKey] == result.expectedOwner.Value {
-			trackedUIDs[id] = live.GetUID()
-		}
-	}
 	if features.SpokeMutableFeatureGate.Enabled(ocmfeature.ManifestWorkApplyMetrics) {
 		outcome := outcomeApplied
 		if strategy.Type == workapiv1.UpdateStrategyTypeReadOnly {
@@ -487,7 +507,7 @@ func buildAppliedStatusCondition(result applyResult, generation int64) metav1.Co
 			Type:               workapiv1.ManifestApplied,
 			Status:             metav1.ConditionFalse,
 			Reason:             reason,
-			Message:            message,
+			Message:            helper.Truncate(message, maxConditionMessageLength),
 			ObservedGeneration: generation,
 		}
 	}

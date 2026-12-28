@@ -396,8 +396,29 @@ func TestManifestWorkExpectedOwnerValidate(t *testing.T) {
 		ResourceIdentifier: workv1.ResourceIdentifier{Resource: "configmaps", Namespace: "ns1", Name: "*"},
 		ExpectedOwner:      &workv1.ExpectedOwner{AnnotationKey: "example.com/owner", Value: "cluster-a/addon"},
 	}}
-	err := (&ManifestWorkWebhook{}).validateRequest(work, nil, ctx)
-	if !apierrors.IsBadRequest(err) {
-		t.Fatalf("want a BadRequest for an expectedOwner with a wildcard name, got %v", err)
+	metadataUpdate := work.DeepCopy()
+	metadataUpdate.Finalizers = []string{"example.com/finalizer"}
+	specUpdate := work.DeepCopy()
+	specUpdate.Spec.ManifestConfigs[0].ExpectedOwner.Value = "cluster-b/addon"
+
+	cases := []struct {
+		name    string
+		oldWork *workv1.ManifestWork
+		wantErr bool
+	}{
+		{name: "create", wantErr: true},
+		{name: "spec update", oldWork: specUpdate, wantErr: true},
+		{name: "finalizer removed from a Work that an older webhook accepted", oldWork: metadataUpdate},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			err := (&ManifestWorkWebhook{}).validateRequest(work, c.oldWork, ctx)
+			if c.wantErr && !apierrors.IsBadRequest(err) {
+				t.Fatalf("want a BadRequest for an expectedOwner with a wildcard name, got %v", err)
+			}
+			if !c.wantErr && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
 	}
 }

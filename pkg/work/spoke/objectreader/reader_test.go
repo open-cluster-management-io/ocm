@@ -1,6 +1,8 @@
 package objectreader
 
 import (
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -870,5 +872,96 @@ func TestIndexWorkByResource(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestUnRegisterUnusedInformers(t *testing.T) {
+	fakeDynamicClient := fakedynamic.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{{Version: "v1", Resource: "secrets"}: "SecretList"})
+	workInformer := workinformers.NewSharedInformerFactory(fakeworkclient.NewSimpleClientset(), 10*time.Minute).Work().V1().ManifestWorks()
+	queue := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]())
+	// With one watch, a namespace can be watched only after the watch of the other one is released.
+	reader, err := (&Options{MaxFeedbackWatch: 1}).NewObjectReader(fakeDynamicClient, workInformer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := func(namespace, name string) workapiv1.ManifestResourceMeta {
+		return workapiv1.ManifestResourceMeta{Version: "v1", Resource: "secrets", Namespace: namespace, Name: name}
+	}
+	register := func(workName string, resourceMeta workapiv1.ManifestResourceMeta) {
+		t.Helper()
+		if err := reader.RegisterInformer(t.Context(), workName, resourceMeta, queue); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unregister := func(workName string, watched ...workapiv1.ManifestResourceMeta) {
+		t.Helper()
+		if err := reader.UnRegisterUnusedInformers(workName, watched); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertRegistrations := func(namespace string, want int) {
+		t.Helper()
+		concreteReader := reader.(*objectReader)
+		concreteReader.RLock()
+		defer concreteReader.RUnlock()
+		got := 0
+		if informer, found := concreteReader.informers[informerKey{
+			GroupVersionResource: schema.GroupVersionResource{Version: "v1", Resource: "secrets"}, namespace: namespace}]; found {
+			got = len(informer.registrations)
+		}
+		if got != want {
+			t.Errorf("registrations in %s = %d, want %d", namespace, got, want)
+		}
+	}
+
+	register("work1", secret("ns1", "a"))
+	register("work1", secret("ns1", "b"))
+	register("work2", secret("ns1", "a"))
+	assertRegistrations("ns1", 3)
+
+	unregister("work1", secret("ns1", "a"))
+	assertRegistrations("ns1", 2)
+	unregister("work1")
+	assertRegistrations("ns1", 1)
+
+	register("work1", secret("ns2", "a"))
+	assertRegistrations("ns2", 0)
+	unregister("work2")
+	assertRegistrations("ns1", 0)
+	register("work1", secret("ns2", "a"))
+	assertRegistrations("ns2", 1)
+}
+
+// Works register and unregister concurrently, while events of the shared informer read the work index.
+func TestUnRegisterUnusedInformers_Concurrent(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	fakeDynamicClient := fakedynamic.NewSimpleDynamicClient(scheme,
+		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "ns1", Name: "a"}})
+	workInformer := workinformers.NewSharedInformerFactory(fakeworkclient.NewSimpleClientset(), 10*time.Minute).Work().V1().ManifestWorks()
+	queue := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]())
+	reader, err := NewOptions().NewObjectReader(fakeDynamicClient, workInformer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resourceMeta := workapiv1.ManifestResourceMeta{Version: "v1", Resource: "secrets", Namespace: "ns1", Name: "a"}
+	var wg sync.WaitGroup
+	for i := range 4 {
+		wg.Go(func() {
+			workName := fmt.Sprintf("work-%d", i)
+			for range 50 {
+				if err := reader.RegisterInformer(t.Context(), workName, resourceMeta, queue); err != nil {
+					t.Error(err)
+				}
+				if err := reader.UnRegisterUnusedInformers(workName, nil); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if informers := reader.(*objectReader).informers; len(informers) != 0 {
+		t.Errorf("informers = %d, want none", len(informers))
 	}
 }

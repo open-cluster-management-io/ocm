@@ -7,6 +7,7 @@ import (
 
 	authenticationv1 "k8s.io/api/authentication/v1"
 	authorizationv1 "k8s.io/api/authorization/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
@@ -16,6 +17,7 @@ import (
 	workv1 "open-cluster-management.io/api/work/v1"
 
 	"open-cluster-management.io/ocm/pkg/features"
+	"open-cluster-management.io/ocm/pkg/work/helper"
 	"open-cluster-management.io/ocm/pkg/work/webhook/common"
 )
 
@@ -50,8 +52,12 @@ func (r *ManifestWorkWebhook) validateRequest(newWork, oldWork *workv1.ManifestW
 		return apierrors.NewBadRequest(err.Error())
 	}
 
-	if err := common.ValidateExpectedOwners(newWork.Spec.ManifestConfigs); err != nil {
-		return apierrors.NewBadRequest(err.Error())
+	// An unchanged spec can have been accepted by an older webhook. Rejecting it here would block metadata
+	// updates, such as the finalizer removal that a deletion waits for.
+	if oldWork == nil || !apiequality.Semantic.DeepEqual(oldWork.Spec, newWork.Spec) {
+		if err := helper.ValidateExpectedOwners(newWork.Spec.ManifestConfigs); err != nil {
+			return apierrors.NewBadRequest(err.Error())
+		}
 	}
 
 	req, err := admission.RequestFromContext(ctx)

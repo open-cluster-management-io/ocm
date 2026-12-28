@@ -3,8 +3,11 @@ package apply
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/openshift/library-go/pkg/operator/resource/resourcemerge"
@@ -32,12 +35,34 @@ type ExpectedOwnerConflictError struct {
 }
 
 func (e *ExpectedOwnerConflictError) Error() string {
-	observed := fmt.Sprintf("%q", e.Observed)
-	if e.Observed == "" {
-		observed = "<none>"
+	// Quoting can make a value longer, so the quoted value is cut. An annotation can be longer than a condition message.
+	quote := func(value string) string { return helper.Truncate(strconv.Quote(value), 1024) }
+	observed := "<none>"
+	if e.Observed != "" {
+		observed = quote(e.Observed)
 	}
-	return fmt.Sprintf("expected owner %q in annotation %q, live resource is owned by %s",
-		e.Expected, e.AnnotationKey, observed)
+	return fmt.Sprintf("expected owner %s in annotation %s, live resource is owned by %s",
+		quote(e.Expected), quote(e.AnnotationKey), observed)
+}
+
+// CheckExpectedOwner returns an ExpectedOwnerConflictError if the live object doesn't have the expected owner annotation.
+func CheckExpectedOwner(live metav1.Object, expected workapiv1.ExpectedOwner) error {
+	if observed := live.GetAnnotations()[expected.AnnotationKey]; observed != expected.Value {
+		return &ExpectedOwnerConflictError{AnnotationKey: expected.AnnotationKey, Expected: expected.Value, Observed: observed}
+	}
+	return nil
+}
+
+// ExpectedOwnerRecord is what the Work tracks for one resource: a UID, and the owner it was verified for.
+type ExpectedOwnerRecord interface {
+	// Tracked returns the tracked UID, empty if there is none, and whether an owner was verified for it.
+	Tracked() (uid types.UID, verified bool)
+	// Acquire tracks a resource after its owner was verified.
+	Acquire(uid types.UID)
+	// SaveAdoption tracks a resource and persists that before the resource is adopted.
+	SaveAdoption(ctx context.Context, uid types.UID) error
+	// UndoAdoption persists what was tracked before SaveAdoption.
+	UndoAdoption(ctx context.Context) error
 }
 
 // ExpectedOwnerApply applies a manifest that declares an expectedOwner. It creates an absent resource,
@@ -46,13 +71,23 @@ func (e *ExpectedOwnerConflictError) Error() string {
 type ExpectedOwnerApply struct {
 	client   dynamic.Interface
 	expected workapiv1.ExpectedOwner
-	// trackedUID is the UID this Work already tracks for the resource, if any. An unannotated
-	// Namespace is adopted only when its UID is not tracked, so a Namespace is adopted at most once.
-	trackedUID types.UID
+	record   ExpectedOwnerRecord
 }
 
-func NewExpectedOwnerApply(client dynamic.Interface, expected workapiv1.ExpectedOwner, trackedUID types.UID) *ExpectedOwnerApply {
-	return &ExpectedOwnerApply{client: client, expected: expected, trackedUID: trackedUID}
+func NewExpectedOwnerApply(client dynamic.Interface, expected workapiv1.ExpectedOwner, record ExpectedOwnerRecord) *ExpectedOwnerApply {
+	return &ExpectedOwnerApply{client: client, expected: expected, record: record}
+}
+
+// CheckLive checks the owner of the live object without writing. An absent object has no owner to conflict with.
+func (a *ExpectedOwnerApply) CheckLive(ctx context.Context, gvr schema.GroupVersionResource, namespace, name string) error {
+	live, err := a.client.Resource(gvr).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return CheckExpectedOwner(live, a.expected)
 }
 
 func (a *ExpectedOwnerApply) Apply(ctx context.Context,
@@ -109,56 +144,55 @@ func (a *ExpectedOwnerApply) Apply(ctx context.Context,
 			// Return a nil interface, not a nil *Unstructured: callers check the result against nil.
 			return nil, err
 		}
+		if err := CheckExpectedOwner(created, a.expected); err != nil {
+			return nil, err
+		}
+		a.record.Acquire(created.GetUID())
+		if err := checkWorkReference(created, owner); err != nil {
+			return nil, err
+		}
 		return created, nil
 	case err != nil:
 		return nil, err
 	}
 
-	checked, err := a.prepare(ctx, gvr, resource, live, owner, createManager, fieldManager)
+	prepared, err := a.prepare(ctx, gvr, resource, live, owner, createManager, fieldManager)
 	if err != nil {
-		if checked == nil {
-			return nil, err
-		}
-		return checked, err
+		return nil, err
 	}
-	obj.SetUID(checked.GetUID())
-	obj.SetResourceVersion(checked.GetResourceVersion())
+	// Tracked before the spec is applied, so the resource can be cleaned up if the API server rejects the spec.
+	a.record.Acquire(prepared.GetUID())
+	obj.SetUID(prepared.GetUID())
+	obj.SetResourceVersion(prepared.GetResourceVersion())
 	applied, err := resource.Apply(ctx, obj.GetName(), obj, metav1.ApplyOptions{FieldManager: fieldManager, Force: true})
 	if err != nil {
-		// Return the checked object so its UID stays tracked for cleanup after a rejected spec.
-		return checked, err
+		return nil, err
+	}
+	if err := a.verify(applied, owner); err != nil {
+		return nil, err
 	}
 	return applied, nil
 }
 
-// prepare checks the live owner and, in one patch bound to the live UID and resourceVersion, adopts an
-// eligible Namespace, sets the Work owner reference, and moves the create manager's fields to the SSA
-// manager. The owner reference is set before the spec is applied, so a spec the API server rejects
+// prepare checks the live owner and adopts an eligible Namespace. Then, in one patch bound to the UID and
+// resourceVersion of the owned object, it sets the Work owner reference and moves the create manager's fields
+// to the SSA manager. The owner reference is set before the spec is applied, so a spec the API server rejects
 // does not prevent cleanup.
 func (a *ExpectedOwnerApply) prepare(ctx context.Context, gvr schema.GroupVersionResource, resource dynamic.ResourceInterface,
 	live *unstructured.Unstructured, owner metav1.OwnerReference, createManager, fieldManager string) (*unstructured.Unstructured, error) {
-	key, value := a.expected.AnnotationKey, a.expected.Value
-	observed, annotated := live.GetAnnotations()[key]
-	refs := live.GetOwnerReferences()
-	// owner carries a "-" suffix when the deletion policy orphans the resource.
-	workUID := types.UID(strings.TrimSuffix(string(owner.UID), "-"))
-	ownedByWork := slices.ContainsFunc(refs, func(ref metav1.OwnerReference) bool { return ref.UID == workUID })
-
-	patch := &unstructured.Unstructured{}
-	if observed != value {
-		if annotated || !a.canAdopt(gvr, live) {
-			conflict := &ExpectedOwnerConflictError{AnnotationKey: key, Expected: value, Observed: observed}
-			// An earlier attempt can set our owner reference and then lose a race. Return the live
-			// object so its UID stays tracked for cleanup, without changing a resource we don't own.
-			if ownedByWork {
-				return live, conflict
-			}
+	if conflict := CheckExpectedOwner(live, a.expected); conflict != nil {
+		if !a.canAdopt(gvr, live, owner) {
 			return nil, conflict
 		}
-		patch.SetAnnotations(map[string]string{key: value})
+		var err error
+		if live, err = a.adopt(ctx, resource, live); err != nil {
+			return nil, err
+		}
 	}
 
+	patch := &unstructured.Unstructured{}
 	modified := false
+	refs := live.GetOwnerReferences()
 	resourcemerge.MergeOwnerRefs(&modified, &refs, []metav1.OwnerReference{owner})
 	if modified {
 		patch.SetOwnerReferences(refs)
@@ -169,41 +203,127 @@ func (a *ExpectedOwnerApply) prepare(ctx context.Context, gvr schema.GroupVersio
 		return entry.Manager == createManager && entry.Operation == metav1.ManagedFieldsOperationUpdate && entry.Subresource == ""
 	}) {
 		if err := excludeWorkReferencesFromCreateFields(fields, createManager, live.GetOwnerReferences()); err != nil {
-			return live, err
+			return nil, err
 		}
 		patch.SetManagedFields(fields)
 		if err := csaupgrade.UpgradeManagedFields(patch, sets.New(createManager), fieldManager); err != nil {
-			return live, err
+			return nil, err
 		}
 	}
 	if len(patch.Object) == 0 {
 		return live, nil
 	}
+	updated, err := patchLive(ctx, resource, live, patch)
+	if err != nil {
+		return nil, err
+	}
+	return updated, a.verify(updated, owner)
+}
+
+// patchLive sends a merge patch that the API server rejects if live was changed or replaced.
+func patchLive(ctx context.Context, resource dynamic.ResourceInterface, live, patch *unstructured.Unstructured) (*unstructured.Unstructured, error) {
 	patch.SetUID(live.GetUID())
 	patch.SetResourceVersion(live.GetResourceVersion())
 	data, err := json.Marshal(patch)
 	if err != nil {
 		return nil, err
 	}
-	updated, err := resource.Patch(ctx, live.GetName(), types.MergePatchType, data, metav1.PatchOptions{})
+	return resource.Patch(ctx, live.GetName(), types.MergePatchType, data, metav1.PatchOptions{})
+}
+
+// adopt sets only the owner annotation. The Work owner reference must wait until the annotation is verified:
+// if admission removed the annotation, deleting the Work would garbage collect a Namespace it never acquired.
+//
+// The adoption is saved first, so it is not repeated if a later save fails or the agent restarts. It is undone
+// only if the patch was definitely not stored. The accepted cost: if the agent stops between the save and the
+// patch, or the outcome stays unknown, the Namespace can be reported as a conflict until its owner annotation is
+// set, because the agent can't tell that apart from an adopted Namespace whose annotation was removed.
+func (a *ExpectedOwnerApply) adopt(ctx context.Context, resource dynamic.ResourceInterface,
+	live *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+	if err := a.record.SaveAdoption(ctx, live.GetUID()); err != nil {
+		return nil, err
+	}
+	patch := &unstructured.Unstructured{}
+	patch.SetAnnotations(map[string]string{a.expected.AnnotationKey: a.expected.Value})
+	adopted, err := patchLive(ctx, resource, live, patch)
+	if err == nil {
+		err = CheckExpectedOwner(adopted, a.expected)
+	} else if !isRejected(err) && !(isServerFailure(err) && isUnchanged(ctx, resource, live)) {
+		return nil, err
+	}
 	if err != nil {
-		if ownedByWork {
-			return live, err
+		if undoErr := a.record.UndoAdoption(ctx); undoErr != nil {
+			return nil, fmt.Errorf("%w, after the adoption failed: %v", undoErr, err)
 		}
 		return nil, err
 	}
-	if observed = updated.GetAnnotations()[key]; observed != value {
-		return updated, &ExpectedOwnerConflictError{AnnotationKey: key, Expected: value, Observed: observed}
-	}
-	return updated, nil
+	return adopted, nil
 }
 
-// canAdopt reports whether an unannotated live resource may be adopted: only a core Namespace, only with
-// the AdoptIfUnannotated policy, and only when this Work doesn't already track the Namespace's UID.
-func (a *ExpectedOwnerApply) canAdopt(gvr schema.GroupVersionResource, live *unstructured.Unstructured) bool {
-	return a.expected.AdoptionPolicy == workapiv1.ExpectedOwnerAdoptionPolicyAdoptIfUnannotated &&
-		gvr.Group == "" && gvr.Resource == "namespaces" &&
-		live.GetUID() != a.trackedUID
+// isRejected reports whether the API server definitely did not store a write.
+func isRejected(err error) bool {
+	var status apierrors.APIStatus
+	if !errors.As(err, &status) {
+		return false
+	}
+	code := status.Status().Code
+	return code >= http.StatusBadRequest && code < http.StatusInternalServerError && code != http.StatusRequestTimeout
+}
+
+// isServerFailure reports whether the API server itself ended a write with an error, for example because it can't
+// reach an admission webhook. The write is then stored or not, but no longer in flight. That is not known after a
+// timeout, a network error, an answer of a proxy or an error without a reason, such as an etcd timeout.
+func isServerFailure(err error) bool {
+	reason := apierrors.ReasonForError(err)
+	return (reason == metav1.StatusReasonInternalError || reason == metav1.StatusReasonServiceUnavailable) &&
+		!apierrors.IsUnexpectedServerError(err)
+}
+
+// isUnchanged reads the object again and reports whether nothing was written since live was read.
+func isUnchanged(ctx context.Context, resource dynamic.ResourceInterface, live *unstructured.Unstructured) bool {
+	current, err := resource.Get(ctx, live.GetName(), metav1.GetOptions{})
+	return err == nil && current.GetUID() == live.GetUID() && current.GetResourceVersion() == live.GetResourceVersion()
+}
+
+// canAdopt reports whether a live resource without the expected owner may be adopted: only an unannotated core
+// Namespace, only with the AdoptIfUnannotated policy, and only once per UID.
+func (a *ExpectedOwnerApply) canAdopt(gvr schema.GroupVersionResource, live *unstructured.Unstructured, owner metav1.OwnerReference) bool {
+	if _, annotated := live.GetAnnotations()[a.expected.AnnotationKey]; annotated ||
+		a.expected.AdoptionPolicy != workapiv1.ExpectedOwnerAdoptionPolicyAdoptIfUnannotated ||
+		gvr.Group != "" || gvr.Resource != "namespaces" {
+		return false
+	}
+	uid, verified := a.record.Tracked()
+	if uid != live.GetUID() {
+		return true
+	}
+	// A ReadOnly manifest is tracked without an owner while the feature gate is off. Such a UID counts as
+	// applied by this Work only if the Work also set its owner reference.
+	return !verified && !hasWorkReference(live, owner)
+}
+
+// verify checks the result of a write. Mutating admission can change the owner annotation or the owner references.
+func (a *ExpectedOwnerApply) verify(written *unstructured.Unstructured, owner metav1.OwnerReference) error {
+	if err := CheckExpectedOwner(written, a.expected); err != nil {
+		return err
+	}
+	return checkWorkReference(written, owner)
+}
+
+// checkWorkReference checks that the owner reference of this Work follows its deletion policy. The UID of
+// owner has a "-" suffix when the policy orphans the resource.
+func checkWorkReference(written *unstructured.Unstructured, owner metav1.OwnerReference) error {
+	want := !strings.HasSuffix(string(owner.UID), "-")
+	if got := hasWorkReference(written, owner); got != want {
+		return fmt.Errorf("the owner reference to AppliedManifestWork %q was changed during the write: present is %t, want %t",
+			owner.Name, got, want)
+	}
+	return nil
+}
+
+func hasWorkReference(live *unstructured.Unstructured, owner metav1.OwnerReference) bool {
+	workUID := types.UID(strings.TrimSuffix(string(owner.UID), "-"))
+	return slices.ContainsFunc(live.GetOwnerReferences(), func(ref metav1.OwnerReference) bool { return ref.UID == workUID })
 }
 
 // The create needs a Work owner reference for immediate cleanup. Keep Work references out of the

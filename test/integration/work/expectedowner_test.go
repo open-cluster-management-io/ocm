@@ -312,4 +312,140 @@ var _ = Describe("ManifestWork expectedOwner", func() {
 			g.Expect(resources[0].UID).To(Equal(string(live.UID)))
 		}, eventuallyTimeout, eventuallyInterval).Should(Succeed())
 	})
+	// dataConfig reads the "phase" value of a ConfigMap, and completes the manifest when the phase is "done".
+	dataConfig := func(name string, expected *workapiv1.ExpectedOwner) workapiv1.ManifestConfigOption {
+		return workapiv1.ManifestConfigOption{
+			ResourceIdentifier: workapiv1.ResourceIdentifier{Resource: "configmaps", Namespace: clusterName, Name: name},
+			UpdateStrategy:     ssaForce(),
+			ExpectedOwner:      expected,
+			FeedbackRules: []workapiv1.FeedbackRule{{Type: workapiv1.JSONPathsType,
+				JsonPaths: []workapiv1.JsonPath{{Name: "phase", Path: ".data.phase"}}}},
+			ConditionRules: []workapiv1.ConditionRule{{Type: workapiv1.CelConditionExpressionsType,
+				Condition: workapiv1.ManifestComplete, CelExpressions: []string{`object.data.phase == "done"`}}},
+		}
+	}
+	dataConfigMap := func(name, ownerValue, phase string) *corev1.ConfigMap {
+		cm := util.NewConfigmap(clusterName, name, map[string]string{"phase": phase}, nil)
+		cm.Annotations = map[string]string{expectedOwnerKey: ownerValue}
+		return cm
+	}
+
+	It("reports no status from an object of another owner, and recovers when the owner is restored", func(ctx SpecContext) {
+		maps := spokeKubeClient.CoreV1().ConfigMaps(clusterName)
+		live, err := maps.Create(ctx, dataConfigMap("checked", "other/addon", "done"), metav1.CreateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+
+		work := util.NewManifestWork(clusterName, workName, []workapiv1.Manifest{
+			util.ToManifest(dataConfigMap("checked", owner, "done")), util.ToManifest(dataConfigMap("incomplete", owner, "running"))})
+		work.Spec.ManifestConfigs = []workapiv1.ManifestConfigOption{
+			dataConfig("checked", expectedOwner(workapiv1.ExpectedOwnerAdoptionPolicyNone)), dataConfig("incomplete", nil)}
+		_, err = works().Create(ctx, work, metav1.CreateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+
+		assertConflict := func(g Gomega) {
+			g.Expect(manifestApplied(g, "checked").Reason).To(Equal(workapiv1.AppliedManifestHostingResourceConflict))
+			current, err := works().Get(context.Background(), workName, metav1.GetOptions{})
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(meta.IsStatusConditionFalse(current.Status.Conditions, workapiv1.WorkApplied)).To(BeTrue())
+			g.Expect(meta.IsStatusConditionTrue(current.Status.Conditions, workapiv1.WorkComplete)).To(BeFalse())
+			checked, sibling := current.Status.ResourceStatus.Manifests[0], current.Status.ResourceStatus.Manifests[1]
+			g.Expect(checked.StatusFeedbacks.Values).To(BeEmpty())
+			g.Expect(meta.FindStatusCondition(checked.Conditions, workapiv1.ManifestComplete)).To(BeNil())
+			// The status controller is done with this Work once the sibling has its values.
+			g.Expect(sibling.StatusFeedbacks.Values).To(HaveLen(1))
+		}
+		Eventually(assertConflict, eventuallyTimeout, eventuallyInterval).Should(Succeed())
+		// Longer than the interval of the status controller, and of a retry after the conflict.
+		Consistently(assertConflict, 10, eventuallyInterval).Should(Succeed())
+
+		By("restoring the owner")
+		live.Annotations[expectedOwnerKey] = owner
+		_, err = maps.Update(ctx, live, metav1.UpdateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(func(g Gomega) {
+			g.Expect(manifestApplied(g, "checked").Status).To(Equal(metav1.ConditionTrue))
+			current, err := works().Get(context.Background(), workName, metav1.GetOptions{})
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(meta.IsStatusConditionTrue(current.Status.Conditions, workapiv1.WorkApplied)).To(BeTrue())
+			checked := current.Status.ResourceStatus.Manifests[0]
+			g.Expect(checked.StatusFeedbacks.Values).To(HaveLen(1))
+			g.Expect(meta.IsStatusConditionTrue(checked.Conditions, workapiv1.ManifestComplete)).To(BeTrue())
+		}, eventuallyTimeout, eventuallyInterval).Should(Succeed())
+	})
+
+	It("reports a completed Work whose resource changed its owner, and recovers after that resource is deleted", func(ctx SpecContext) {
+		maps := spokeKubeClient.CoreV1().ConfigMaps(clusterName)
+		work := util.NewManifestWork(clusterName, workName, []workapiv1.Manifest{
+			util.ToManifest(dataConfigMap("checked", owner, "done")), util.ToManifest(dataConfigMap("sibling", owner, "done"))})
+		work.Spec.ManifestConfigs = []workapiv1.ManifestConfigOption{
+			dataConfig("checked", expectedOwner(workapiv1.ExpectedOwnerAdoptionPolicyNone)), dataConfig("sibling", nil)}
+		_, err := works().Create(ctx, work, metav1.CreateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		assertWork := func(g Gomega, healthy bool) {
+			current, err := works().Get(context.Background(), workName, metav1.GetOptions{})
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(meta.IsStatusConditionTrue(current.Status.Conditions, workapiv1.WorkApplied)).To(Equal(healthy))
+			g.Expect(meta.IsStatusConditionTrue(current.Status.Conditions, workapiv1.WorkComplete)).To(Equal(healthy))
+		}
+		Eventually(assertWork, eventuallyTimeout, eventuallyInterval).WithArguments(true).Should(Succeed())
+
+		_, err = maps.Patch(ctx, "checked", types.MergePatchType,
+			[]byte(fmt.Sprintf(`{"metadata":{"annotations":{%q:"other/addon"}}}`, expectedOwnerKey)), metav1.PatchOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(func(g Gomega) {
+			assertWork(g, false)
+			g.Expect(manifestApplied(g, "checked").Reason).To(Equal(workapiv1.AppliedManifestHostingResourceConflict))
+		}, eventuallyTimeout, eventuallyInterval).Should(Succeed())
+
+		// The Work is applied again, although its sibling is still complete.
+		Expect(maps.Delete(ctx, "checked", metav1.DeleteOptions{})).To(Succeed())
+		Eventually(func(g Gomega) {
+			assertWork(g, true)
+			created, err := maps.Get(context.Background(), "checked", metav1.GetOptions{})
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(created.Annotations[expectedOwnerKey]).To(Equal(owner))
+		}, eventuallyTimeout, eventuallyInterval).Should(Succeed())
+	})
+
+	It("applies and deletes nothing for a Work with an invalid expectedOwner", func(ctx SpecContext) {
+		maps := spokeKubeClient.CoreV1().ConfigMaps(clusterName)
+		work := util.NewManifestWork(clusterName, workName, []workapiv1.Manifest{util.ToManifest(dataConfigMap("previous", owner, "done"))})
+		work, err := works().Create(ctx, work, metav1.CreateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		var tracked []workapiv1.AppliedManifestResourceMeta
+		Eventually(func(g Gomega) {
+			g.Expect(manifestApplied(g, "previous").Status).To(Equal(metav1.ConditionTrue))
+			tracked = appliedResources(g, work)
+			g.Expect(tracked).To(HaveLen(1))
+		}, eventuallyTimeout, eventuallyInterval).Should(Succeed())
+
+		// The CRD accepts a partial wildcard, and this suite has no webhook.
+		Eventually(func() error {
+			current, err := works().Get(ctx, workName, metav1.GetOptions{})
+			if err != nil {
+				return err
+			}
+			current.Spec.Workload.Manifests = []workapiv1.Manifest{
+				util.ToManifest(dataConfigMap("next", owner, "done")), util.ToManifest(dataConfigMap("sibling", owner, "done"))}
+			current.Spec.ManifestConfigs = []workapiv1.ManifestConfigOption{
+				dataConfig("next-*", expectedOwner(workapiv1.ExpectedOwnerAdoptionPolicyNone))}
+			_, err = works().Update(ctx, current, metav1.UpdateOptions{})
+			return err
+		}, eventuallyTimeout, eventuallyInterval).Should(Succeed())
+		Eventually(func(g Gomega) {
+			for _, name := range []string{"next", "sibling"} {
+				g.Expect(manifestApplied(g, name).Status).To(Equal(metav1.ConditionFalse))
+			}
+		}, eventuallyTimeout, eventuallyInterval).Should(Succeed())
+		Consistently(func(g Gomega) {
+			previous, err := maps.Get(ctx, "previous", metav1.GetOptions{})
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(previous.DeletionTimestamp).To(BeNil())
+			for _, name := range []string{"next", "sibling"} {
+				_, err := maps.Get(ctx, name, metav1.GetOptions{})
+				g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+			}
+			g.Expect(appliedResources(g, work)).To(Equal(tracked))
+		}, 5, eventuallyInterval).Should(Succeed())
+	})
 })

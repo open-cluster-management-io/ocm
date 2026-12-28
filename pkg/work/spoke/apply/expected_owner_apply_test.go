@@ -1,10 +1,16 @@
 package apply
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"slices"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -36,6 +42,28 @@ var (
 	}}
 )
 
+// fakeRecord is an ExpectedOwnerRecord that remembers what the applier did with it.
+type fakeRecord struct {
+	uid      types.UID
+	verified bool
+	saveErr  error
+	calls    []string
+}
+
+func (r *fakeRecord) Tracked() (types.UID, bool) { return r.uid, r.verified }
+
+func (r *fakeRecord) Acquire(uid types.UID) { r.calls = append(r.calls, "acquire "+string(uid)) }
+
+func (r *fakeRecord) SaveAdoption(_ context.Context, uid types.UID) error {
+	r.calls = append(r.calls, "save "+string(uid))
+	return r.saveErr
+}
+
+func (r *fakeRecord) UndoAdoption(context.Context) error {
+	r.calls = append(r.calls, "undo")
+	return nil
+}
+
 func expectedOwnerObject(gvr schema.GroupVersionResource, owner *string, uid string) *unstructured.Unstructured {
 	var u *unstructured.Unstructured
 	if gvr == namespaceGVR {
@@ -64,17 +92,17 @@ func TestExpectedOwnerApply(t *testing.T) {
 	adopt := workapiv1.ExpectedOwnerAdoptionPolicyAdoptIfUnannotated
 
 	cases := []struct {
-		name       string
-		gvr        schema.GroupVersionResource
-		policy     workapiv1.ExpectedOwnerAdoptionPolicy
-		trackedUID types.UID
-		existing   *unstructured.Unstructured
-		required   *unstructured.Unstructured
-		owner      metav1.OwnerReference
-		verbs      []string
-		conflict   bool
-		wantErr    bool
-		check      func(t *testing.T, actions []clienttesting.Action)
+		name     string
+		gvr      schema.GroupVersionResource
+		policy   workapiv1.ExpectedOwnerAdoptionPolicy
+		record   fakeRecord
+		existing *unstructured.Unstructured
+		required *unstructured.Unstructured
+		owner    metav1.OwnerReference
+		verbs    []string
+		conflict bool
+		wantErr  bool
+		check    func(t *testing.T, actions []clienttesting.Action)
 	}{
 		{
 			name: "absent: created with only the current Work reference and the owner annotation",
@@ -147,7 +175,7 @@ func TestExpectedOwnerApply(t *testing.T) {
 			name: "unannotated untracked Namespace with AdoptIfUnannotated: adopted in a patch bound to the read",
 			gvr:  namespaceGVR, policy: adopt, existing: expectedOwnerObject(namespaceGVR, nil, "live-uid"),
 			required: expectedOwnerObject(namespaceGVR, &expected, ""), owner: testWorkOwner,
-			verbs: []string{"get", "patch", "patch"},
+			verbs: []string{"get", "patch", "patch", "patch"},
 			check: func(t *testing.T, actions []clienttesting.Action) {
 				merge := actions[1].(clienttesting.PatchActionImpl)
 				if merge.PatchType != types.MergePatchType {
@@ -161,21 +189,35 @@ func TestExpectedOwnerApply(t *testing.T) {
 				if annotations[testOwnerKey] != expected {
 					t.Errorf("adoption patch annotations = %v", annotations)
 				}
+				if refs, found := md["ownerReferences"]; found {
+					t.Errorf("adoption patch ownerReferences = %v, want none before the owner is verified", refs)
+				}
+				md = patchMetadata(t, actions[2].(clienttesting.PatchActionImpl).Patch)
+				if md["uid"] != "live-uid" || md["resourceVersion"] != "8" {
+					t.Errorf("preparation not bound to the adopted object: uid=%v resourceVersion=%v", md["uid"], md["resourceVersion"])
+				}
+				refs, _ := md["ownerReferences"].([]any)
+				if len(refs) != 1 {
+					t.Fatalf("preparation patch ownerReferences = %v, want only the Work", refs)
+				}
+				if ref, _ := refs[0].(map[string]any); ref["uid"] != string(testWorkOwner.UID) {
+					t.Errorf("preparation patch ownerReferences = %v, want the Work UID %s", refs, testWorkOwner.UID)
+				}
 			},
 		},
 		{
 			name: "unannotated Namespace whose UID the Work already tracks: conflict, no write",
-			gvr:  namespaceGVR, policy: adopt, trackedUID: "live-uid",
+			gvr:  namespaceGVR, policy: adopt, record: fakeRecord{uid: "live-uid", verified: true},
 			existing: expectedOwnerObject(namespaceGVR, nil, "live-uid"),
 			required: expectedOwnerObject(namespaceGVR, &expected, ""), owner: testWorkOwner,
 			verbs: []string{"get"}, conflict: true,
 		},
 		{
 			name: "unannotated Namespace replaced after it was tracked: adopted",
-			gvr:  namespaceGVR, policy: adopt, trackedUID: "old-uid",
+			gvr:  namespaceGVR, policy: adopt, record: fakeRecord{uid: "old-uid", verified: true},
 			existing: expectedOwnerObject(namespaceGVR, nil, "live-uid"),
 			required: expectedOwnerObject(namespaceGVR, &expected, ""), owner: testWorkOwner,
-			verbs: []string{"get", "patch", "patch"},
+			verbs: []string{"get", "patch", "patch", "patch"},
 		},
 		{
 			name: "Namespace with an empty owner annotation: conflict, no write",
@@ -211,19 +253,19 @@ func TestExpectedOwnerApply(t *testing.T) {
 			}
 			client := fakedynamic.NewSimpleDynamicClient(runtime.NewScheme(), objects...)
 			// The fake client can't run apply patches; answer every patch with the live object,
-			// annotated, owned by the Work and at a new resourceVersion after the merge patch.
+			// annotated and at a new resourceVersion, and owned by the Work after the adoption.
 			client.PrependReactor("patch", c.gvr.Resource, func(action clienttesting.Action) (bool, runtime.Object, error) {
 				u := c.existing.DeepCopy()
-				if action.(clienttesting.PatchAction).GetPatchType() == types.MergePatchType {
-					u.SetResourceVersion("8")
-					u.SetAnnotations(map[string]string{testOwnerKey: expected})
+				u.SetResourceVersion("8")
+				u.SetAnnotations(map[string]string{testOwnerKey: expected})
+				if !isAdoption(t, action) {
 					u.SetOwnerReferences([]metav1.OwnerReference{testWorkOwner})
 				}
 				return true, u, nil
 			})
 
 			owner := workapiv1.ExpectedOwner{AnnotationKey: testOwnerKey, Value: expected, AdoptionPolicy: c.policy}
-			_, err := NewExpectedOwnerApply(client, owner, c.trackedUID).Apply(
+			_, err := NewExpectedOwnerApply(client, owner, &c.record).Apply(
 				t.Context(), c.gvr, c.required, c.owner, testSSAOption, testingcommon.NewFakeSyncContext(t, "test").Recorder())
 
 			var conflict *ExpectedOwnerConflictError
@@ -243,6 +285,13 @@ func TestExpectedOwnerApply(t *testing.T) {
 	}
 }
 
+// isAdoption reports whether a patch sets the owner annotation of an existing object.
+func isAdoption(t *testing.T, action clienttesting.Action) bool {
+	t.Helper()
+	patch := action.(clienttesting.PatchAction)
+	return patch.GetPatchType() == types.MergePatchType && patchMetadata(t, patch.GetPatch())["annotations"] != nil
+}
+
 func patchMetadata(t *testing.T, patch []byte) map[string]any {
 	t.Helper()
 	body := map[string]any{}
@@ -256,9 +305,9 @@ func patchMetadata(t *testing.T, patch []byte) map[string]any {
 	return md
 }
 
-// A conflict on an object that already carries this Work's owner reference returns the object, so its UID
-// stays tracked for cleanup. A conflict on any other object returns nothing.
-func TestExpectedOwnerConflictReturnsOnlyObjectsOwnedByTheWork(t *testing.T) {
+// An owner reference of this Work doesn't prove that it acquired the object: anyone can copy it. A conflict
+// returns no object and records nothing, with or without the reference.
+func TestExpectedOwnerConflictRecordsNothing(t *testing.T) {
 	expected := testOwnerValue
 	for _, ownedByWork := range []bool{true, false} {
 		for _, annotation := range []*string{nil, new("cluster-b/addon")} {
@@ -268,20 +317,260 @@ func TestExpectedOwnerConflictReturnsOnlyObjectsOwnedByTheWork(t *testing.T) {
 			}
 			client := fakedynamic.NewSimpleDynamicClient(runtime.NewScheme(), live)
 			owner := workapiv1.ExpectedOwner{AnnotationKey: testOwnerKey, Value: expected}
-			result, err := NewExpectedOwnerApply(client, owner, "").Apply(t.Context(), clusterRoleGVR,
+			record := &fakeRecord{}
+			result, err := NewExpectedOwnerApply(client, owner, record).Apply(t.Context(), clusterRoleGVR,
 				expectedOwnerObject(clusterRoleGVR, &expected, ""), testWorkOwner, testSSAOption, nil)
 			var conflict *ExpectedOwnerConflictError
 			if !errors.As(err, &conflict) {
 				t.Fatalf("want ExpectedOwnerConflictError, got %v", err)
 			}
-			switch {
-			case ownedByWork && (result == nil || result.(*unstructured.Unstructured).GetUID() != "original"):
-				t.Errorf("owned by the Work: result = %v", result)
-			case !ownedByWork && result != nil:
-				t.Errorf("not owned by the Work: result = %v, want nil", result)
+			if result != nil || len(record.calls) != 0 {
+				t.Errorf("owned by the Work %v: result = %v, record calls = %v, want none", ownedByWork, result, record.calls)
 			}
 			testingcommon.AssertActions(t, client.Actions(), "get")
 		}
+	}
+}
+
+// Mutating admission can change the result of each write. The applier reports that, stops before the next
+// write, and records only what it verified.
+func TestExpectedOwnerVerifiesEachWrite(t *testing.T) {
+	expected := testOwnerValue
+	const create, adopt, prepare, ssa = "create", "adopt", "prepare", "apply"
+	changeOwner := func(u *unstructured.Unstructured) {
+		u.SetAnnotations(map[string]string{testOwnerKey: "cluster-b/addon"})
+	}
+	removeRefs := func(u *unstructured.Unstructured) { u.SetOwnerReferences(nil) }
+	addRef := func(u *unstructured.Unstructured) { u.SetOwnerReferences([]metav1.OwnerReference{testWorkOwner}) }
+	orphan := testWorkOwner
+	orphan.UID += "-"
+
+	cases := []struct {
+		name         string
+		gvr          schema.GroupVersionResource
+		live         *unstructured.Unstructured
+		owner        metav1.OwnerReference
+		stage        string
+		mutate       func(*unstructured.Unstructured)
+		wantConflict bool
+		wantVerbs    []string
+		wantCalls    []string
+	}{
+		{name: "owner changed by Create", gvr: clusterRoleGVR, owner: testWorkOwner, stage: create, mutate: changeOwner,
+			wantConflict: true, wantVerbs: []string{"get", "create"}},
+		{name: "reference removed by Create", gvr: clusterRoleGVR, owner: testWorkOwner, stage: create, mutate: removeRefs,
+			wantVerbs: []string{"get", "create"}, wantCalls: []string{"acquire live-uid"}},
+		{name: "reference added by Create with the orphan policy", gvr: clusterRoleGVR, owner: orphan, stage: create, mutate: addRef,
+			wantVerbs: []string{"get", "create"}, wantCalls: []string{"acquire live-uid"}},
+		{name: "owner changed by the preparation", gvr: clusterRoleGVR, live: expectedOwnerObject(clusterRoleGVR, &expected, "live-uid"),
+			owner: testWorkOwner, stage: prepare, mutate: changeOwner, wantConflict: true, wantVerbs: []string{"get", "patch"}},
+		{name: "reference removed by the preparation", gvr: clusterRoleGVR, live: expectedOwnerObject(clusterRoleGVR, &expected, "live-uid"),
+			owner: testWorkOwner, stage: prepare, mutate: removeRefs, wantVerbs: []string{"get", "patch"}},
+		{name: "owner removed by the adoption", gvr: namespaceGVR, live: expectedOwnerObject(namespaceGVR, nil, "live-uid"),
+			owner: testWorkOwner, stage: adopt, mutate: func(u *unstructured.Unstructured) { u.SetAnnotations(nil) },
+			wantConflict: true, wantVerbs: []string{"get", "patch"}, wantCalls: []string{"save live-uid", "undo"}},
+		{name: "reference removed after the adoption", gvr: namespaceGVR, live: expectedOwnerObject(namespaceGVR, nil, "live-uid"),
+			owner: testWorkOwner, stage: prepare, mutate: removeRefs, wantVerbs: []string{"get", "patch", "patch"},
+			wantCalls: []string{"save live-uid"}},
+		{name: "owner changed by the apply", gvr: clusterRoleGVR, live: expectedOwnerObject(clusterRoleGVR, &expected, "live-uid"),
+			owner: testWorkOwner, stage: ssa, mutate: changeOwner, wantConflict: true, wantVerbs: []string{"get", "patch", "patch"},
+			wantCalls: []string{"acquire live-uid"}},
+		{name: "reference removed by the apply", gvr: clusterRoleGVR, live: expectedOwnerObject(clusterRoleGVR, &expected, "live-uid"),
+			owner: testWorkOwner, stage: ssa, mutate: removeRefs, wantVerbs: []string{"get", "patch", "patch"},
+			wantCalls: []string{"acquire live-uid"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var objects []runtime.Object
+			if c.live != nil {
+				objects = append(objects, c.live)
+			}
+			client := fakedynamic.NewSimpleDynamicClient(runtime.NewScheme(), objects...)
+			client.PrependReactor("create", "*", func(action clienttesting.Action) (bool, runtime.Object, error) {
+				created := action.(clienttesting.CreateAction).GetObject().(*unstructured.Unstructured).DeepCopy()
+				created.SetUID("live-uid")
+				c.mutate(created)
+				return true, created, nil
+			})
+			client.PrependReactor("patch", "*", func(action clienttesting.Action) (bool, runtime.Object, error) {
+				stage, patched := ssa, expectedOwnerObject(c.gvr, &expected, "live-uid")
+				switch {
+				case isAdoption(t, action):
+					stage = adopt
+				case action.(clienttesting.PatchAction).GetPatchType() == types.MergePatchType:
+					stage = prepare
+				}
+				if stage != adopt {
+					patched.SetOwnerReferences([]metav1.OwnerReference{testWorkOwner})
+				}
+				if stage == c.stage {
+					c.mutate(patched)
+				}
+				return true, patched, nil
+			})
+			expectedOwner := workapiv1.ExpectedOwner{AnnotationKey: testOwnerKey, Value: expected}
+			if c.gvr == namespaceGVR {
+				expectedOwner.AdoptionPolicy = workapiv1.ExpectedOwnerAdoptionPolicyAdoptIfUnannotated
+			}
+			record := &fakeRecord{}
+			_, err := NewExpectedOwnerApply(client, expectedOwner, record).Apply(
+				t.Context(), c.gvr, expectedOwnerObject(c.gvr, &expected, ""), c.owner, testSSAOption, nil)
+
+			var conflict *ExpectedOwnerConflictError
+			if err == nil || errors.As(err, &conflict) != c.wantConflict {
+				t.Errorf("err = %v, want an owner conflict: %v", err, c.wantConflict)
+			}
+			testingcommon.AssertActions(t, client.Actions(), c.wantVerbs...)
+			if !slices.Equal(record.calls, c.wantCalls) {
+				t.Errorf("record calls = %v, want %v", record.calls, c.wantCalls)
+			}
+		})
+	}
+}
+
+// The adoption is saved before the patch. It is undone only if the API server definitely didn't store the patch.
+func TestExpectedOwnerAdoptionRecord(t *testing.T) {
+	expected := testOwnerValue
+	resource := namespaceGVR.GroupResource()
+	webhookErr := apierrors.NewInternalError(errors.New("failed calling webhook"))
+	cases := []struct {
+		name     string
+		record   fakeRecord
+		ownedBy  []metav1.OwnerReference
+		patchErr error
+		// reread changes the object that is read again after patchErr, and rereadErr fails that read.
+		reread    func(live *unstructured.Unstructured)
+		rereadErr error
+		wantCalls []string
+		wantVerbs []string
+	}{
+		{name: "adopted", wantVerbs: []string{"get", "patch", "patch", "patch"}, wantCalls: []string{"save live-uid", "acquire live-uid"}},
+		{name: "not saved", record: fakeRecord{saveErr: errors.New("save failed")}, wantVerbs: []string{"get"},
+			wantCalls: []string{"save live-uid"}},
+		{name: "write conflict", patchErr: apierrors.NewConflict(resource, "addon-ns", errors.New("modified")),
+			wantVerbs: []string{"get", "patch"}, wantCalls: []string{"save live-uid", "undo"}},
+		{name: "too many requests", patchErr: apierrors.NewTooManyRequests("busy", 0),
+			wantVerbs: []string{"get", "patch"}, wantCalls: []string{"save live-uid", "undo"}},
+		{name: "forbidden", patchErr: apierrors.NewForbidden(resource, "addon-ns", errors.New("denied")),
+			wantVerbs: []string{"get", "patch"}, wantCalls: []string{"save live-uid", "undo"}},
+		{name: "invalid", patchErr: apierrors.NewInvalid(schema.GroupKind{Kind: "Namespace"}, "addon-ns", nil),
+			wantVerbs: []string{"get", "patch"}, wantCalls: []string{"save live-uid", "undo"}},
+		{name: "webhook unreachable", patchErr: webhookErr,
+			wantVerbs: []string{"get", "patch", "get"}, wantCalls: []string{"save live-uid", "undo"}},
+		{name: "service unavailable", patchErr: apierrors.NewServiceUnavailable("starting"),
+			wantVerbs: []string{"get", "patch", "get"}, wantCalls: []string{"save live-uid", "undo"}},
+		{name: "server error, object changed", patchErr: webhookErr,
+			reread:    func(live *unstructured.Unstructured) { live.SetResourceVersion("8") },
+			wantVerbs: []string{"get", "patch", "get"}, wantCalls: []string{"save live-uid"}},
+		{name: "server error, object replaced", patchErr: webhookErr,
+			reread:    func(live *unstructured.Unstructured) { live.SetUID("other-uid") },
+			wantVerbs: []string{"get", "patch", "get"}, wantCalls: []string{"save live-uid"}},
+		{name: "server error, object can't be read", patchErr: webhookErr, rereadErr: errors.New("connection reset"),
+			wantVerbs: []string{"get", "patch", "get"}, wantCalls: []string{"save live-uid"}},
+		// The write can still be in flight after these, so an unchanged object proves nothing.
+		{name: "gateway timeout", patchErr: apierrors.NewTimeoutError("timeout", 0),
+			wantVerbs: []string{"get", "patch"}, wantCalls: []string{"save live-uid"}},
+		{name: "server timeout", patchErr: apierrors.NewServerTimeout(resource, "patch", 0),
+			wantVerbs: []string{"get", "patch"}, wantCalls: []string{"save live-uid"}},
+		{name: "storage error without a reason", patchErr: &apierrors.StatusError{ErrStatus: metav1.Status{
+			Status: metav1.StatusFailure, Code: http.StatusInternalServerError, Message: "etcdserver: request timed out"}},
+			wantVerbs: []string{"get", "patch"}, wantCalls: []string{"save live-uid"}},
+		{name: "server error of a proxy", patchErr: apierrors.NewGenericServerResponse(http.StatusInternalServerError, "patch", resource,
+			"addon-ns", "bad backend", 0, true), wantVerbs: []string{"get", "patch"}, wantCalls: []string{"save live-uid"}},
+		{name: "network error", patchErr: errors.New("connection reset"),
+			wantVerbs: []string{"get", "patch"}, wantCalls: []string{"save live-uid"}},
+		{name: "tracked without an owner by a ReadOnly manifest", record: fakeRecord{uid: "live-uid"},
+			wantVerbs: []string{"get", "patch", "patch", "patch"}, wantCalls: []string{"save live-uid", "acquire live-uid"}},
+		{name: "tracked without an owner after the Work applied it", record: fakeRecord{uid: "live-uid"},
+			ownedBy: []metav1.OwnerReference{testWorkOwner}, wantVerbs: []string{"get"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			live := expectedOwnerObject(namespaceGVR, nil, "live-uid")
+			live.SetOwnerReferences(c.ownedBy)
+			client := fakedynamic.NewSimpleDynamicClient(runtime.NewScheme(), live)
+			client.PrependReactor("patch", "namespaces", func(action clienttesting.Action) (bool, runtime.Object, error) {
+				if c.patchErr != nil {
+					return true, nil, c.patchErr
+				}
+				patched := expectedOwnerObject(namespaceGVR, &expected, "live-uid")
+				if !isAdoption(t, action) {
+					patched.SetOwnerReferences([]metav1.OwnerReference{testWorkOwner})
+				}
+				return true, patched, nil
+			})
+			reads := 0
+			client.PrependReactor("get", "namespaces", func(clienttesting.Action) (bool, runtime.Object, error) {
+				reads++
+				if reads == 1 {
+					return false, nil, nil
+				}
+				current := live.DeepCopy()
+				if c.reread != nil {
+					c.reread(current)
+				}
+				return true, current, c.rereadErr
+			})
+			owner := workapiv1.ExpectedOwner{AnnotationKey: testOwnerKey, Value: expected,
+				AdoptionPolicy: workapiv1.ExpectedOwnerAdoptionPolicyAdoptIfUnannotated}
+			_, err := NewExpectedOwnerApply(client, owner, &c.record).Apply(t.Context(), namespaceGVR,
+				expectedOwnerObject(namespaceGVR, &expected, ""), testWorkOwner, testSSAOption, nil)
+			if wantErr := len(c.wantVerbs) < 4; (err != nil) != wantErr {
+				t.Errorf("err = %v, wantErr %v", err, wantErr)
+			}
+			testingcommon.AssertActions(t, client.Actions(), c.wantVerbs...)
+			if !slices.Equal(c.record.calls, c.wantCalls) {
+				t.Errorf("record calls = %v, want %v", c.record.calls, c.wantCalls)
+			}
+		})
+	}
+}
+
+// The preparation adds or removes only the reference of this Work.
+func TestExpectedOwnerPreservesOtherReferences(t *testing.T) {
+	expected := testOwnerValue
+	other := testWorkOwner
+	other.Name, other.UID = "other", "other-uid"
+	orphan := testWorkOwner
+	orphan.UID += "-"
+	for _, c := range []struct {
+		name  string
+		live  []metav1.OwnerReference
+		owner metav1.OwnerReference
+		want  []any
+	}{
+		{name: "added", live: []metav1.OwnerReference{other}, owner: testWorkOwner, want: []any{"other-uid", "amw-uid"}},
+		{name: "removed", live: []metav1.OwnerReference{other, testWorkOwner}, owner: orphan, want: []any{"other-uid"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			live := expectedOwnerObject(clusterRoleGVR, &expected, "live-uid")
+			live.SetOwnerReferences(c.live)
+			client := fakedynamic.NewSimpleDynamicClient(runtime.NewScheme(), live)
+			_, _ = NewExpectedOwnerApply(client, workapiv1.ExpectedOwner{AnnotationKey: testOwnerKey, Value: expected}, &fakeRecord{}).Apply(
+				t.Context(), clusterRoleGVR, expectedOwnerObject(clusterRoleGVR, &expected, ""), c.owner, testSSAOption, nil)
+			refs, _ := patchMetadata(t, client.Actions()[1].(clienttesting.PatchAction).GetPatch())["ownerReferences"].([]any)
+			var got []any
+			for _, ref := range refs {
+				got = append(got, ref.(map[string]any)["uid"])
+			}
+			if !slices.Equal(got, c.want) {
+				t.Errorf("owner references = %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+// The full values are compared, but the message is short: quoting can make a value ten times longer.
+func TestExpectedOwnerConflictMessage(t *testing.T) {
+	prefix := strings.Repeat("\x01", 35000)
+	expected := workapiv1.ExpectedOwner{AnnotationKey: testOwnerKey, Value: prefix + "a"}
+	live := expectedOwnerObject(clusterRoleGVR, new(prefix+"b"), "live-uid")
+	err := CheckExpectedOwner(live, expected)
+	if err == nil {
+		t.Fatal("values that differ only after the part in the message must conflict")
+	}
+	if len(err.Error()) > 4096 || !utf8.ValidString(err.Error()) {
+		t.Errorf("message has %d bytes", len(err.Error()))
 	}
 }
 
@@ -297,7 +586,7 @@ func TestExpectedOwnerRejectsUnsupportedStrategies(t *testing.T) {
 	} {
 		client := fakedynamic.NewSimpleDynamicClient(runtime.NewScheme())
 		owner := workapiv1.ExpectedOwner{AnnotationKey: testOwnerKey, Value: expected}
-		_, err := NewExpectedOwnerApply(client, owner, "").Apply(t.Context(), clusterRoleGVR,
+		_, err := NewExpectedOwnerApply(client, owner, &fakeRecord{}).Apply(t.Context(), clusterRoleGVR,
 			expectedOwnerObject(clusterRoleGVR, &expected, ""), testWorkOwner,
 			&workapiv1.ManifestConfigOption{UpdateStrategy: strategy}, nil)
 		if err == nil {
