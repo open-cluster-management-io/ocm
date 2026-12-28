@@ -14,11 +14,13 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/itchyny/timefmt-go"
 )
@@ -166,7 +168,7 @@ func init() {
 		"atan2":          mathFunc2("atan2", math.Atan2),
 		"copysign":       mathFunc2("copysign", math.Copysign),
 		"drem":           mathFunc2("drem", funcDrem),
-		"fdim":           mathFunc2("fdim", math.Dim),
+		"fdim":           mathFunc2("fdim", funcFdim),
 		"fmax":           mathFunc2("fmax", funcFmax),
 		"fmin":           mathFunc2("fmin", funcFmin),
 		"fmod":           mathFunc2("fmod", math.Mod),
@@ -200,6 +202,7 @@ func init() {
 		"strptime":       argFunc1(funcStrptime),
 		"now":            argFunc0(funcNow),
 		"_match":         argFunc3(nil),
+		"_splits":        argFunc3(nil),
 		"_captures":      argFunc0(funcCaptures),
 		"error":          {argcount0 | argcount1, false, funcError},
 		"halt":           argFunc0(funcHalt),
@@ -486,10 +489,18 @@ func funcToString(v any) any {
 }
 
 func toString(v any) string {
-	if s, ok := v.(string); ok {
-		return s
+	switch v := v.(type) {
+	case string:
+		return v
+	case int:
+		return strconv.Itoa(v)
+	case *big.Int:
+		return v.String()
+	case json.Number:
+		return v.String()
+	default:
+		return jsonMarshal(v)
 	}
-	return jsonMarshal(v)
 }
 
 func funcType(v any) any {
@@ -511,7 +522,7 @@ func funcReverse(v any) any {
 func funcContains(v, x any) any {
 	return binopTypeSwitch(v, x,
 		func(l, r int) any { return l == r },
-		func(l, r float64) any { return l == r },
+		func(l, r float64) any { return l == r && Compare(v, x) == 0 },
 		func(l, r *big.Int) any { return l.Cmp(r) == 0 },
 		func(l, r string) any { return strings.Contains(l, r) },
 		func(l, r []any) any {
@@ -551,7 +562,7 @@ func funcInside(v, x any) any {
 }
 
 func funcIndices(v, x any) any {
-	return indexFunc("indices", v, x, indices)
+	return indexFunc("indices", v, x, indices, stringIndices)
 }
 
 func indices(vs, xs []any) any {
@@ -567,6 +578,25 @@ func indices(vs, xs []any) any {
 	return rs
 }
 
+func stringIndices(s, t string) any {
+	rs := []any{}
+	if t == "" {
+		return rs
+	}
+	var i, n int
+	for {
+		j := strings.Index(s[i:], t)
+		if j < 0 {
+			return rs
+		}
+		n += utf8.RuneCountInString(s[i : i+j])
+		rs = append(rs, n)
+		_, size := utf8.DecodeRuneInString(s[i+j:])
+		i += j + size
+		n++
+	}
+}
+
 func funcIndex(v, x any) any {
 	return indexFunc("index", v, x, func(vs, xs []any) any {
 		if len(xs) == 0 {
@@ -576,6 +606,14 @@ func funcIndex(v, x any) any {
 			if Compare(vs[i:i+len(xs)], xs) == 0 {
 				return i
 			}
+		}
+		return nil
+	}, func(s, t string) any {
+		if t == "" {
+			return nil
+		}
+		if i := strings.Index(s, t); i >= 0 {
+			return utf8.RuneCountInString(s[:i])
 		}
 		return nil
 	})
@@ -592,10 +630,18 @@ func funcRindex(v, x any) any {
 			}
 		}
 		return nil
+	}, func(s, t string) any {
+		if t == "" {
+			return nil
+		}
+		if i := strings.LastIndex(s, t); i >= 0 {
+			return utf8.RuneCountInString(s[:i])
+		}
+		return nil
 	})
 }
 
-func indexFunc(name string, v, x any, f func(_, _ []any) any) any {
+func indexFunc(name string, v, x any, f func(_, _ []any) any, g func(_, _ string) any) any {
 	switch v := v.(type) {
 	case nil:
 		return nil
@@ -608,7 +654,11 @@ func indexFunc(name string, v, x any, f func(_, _ []any) any) any {
 		}
 	case string:
 		if x, ok := x.(string); ok {
-			return f(explode(v), explode(x))
+			// Invalid bytes become U+FFFD in explode, so they match each other.
+			if !utf8.ValidString(v) || !utf8.ValidString(x) {
+				return f(explode(v), explode(x))
+			}
+			return g(v, x)
 		}
 		return &func1TypeError{name, v, x}
 	default:
@@ -726,6 +776,9 @@ func funcImplode(v any) any {
 	var sb strings.Builder
 	sb.Grow(len(vs))
 	for _, v := range vs {
+		if f, ok := v.(float64); ok && math.IsNaN(f) {
+			return &func0TypeError{"implode", vs}
+		}
 		if r, ok := ToInt(v); ok {
 			if 0 <= r && r <= utf8.MaxRune {
 				sb.WriteRune(rune(r))
@@ -938,10 +991,7 @@ func funcToBase64(v any) any {
 }
 
 func funcToBase64d(v any) any {
-	x := toString(v)
-	if i := strings.IndexRune(x, base64.StdPadding); i >= 0 {
-		x = x[:i]
-	}
+	x := strings.TrimRight(toString(v), string(base64.StdPadding))
 	y, err := base64.RawStdEncoding.DecodeString(x)
 	if err != nil {
 		return &func0WrapError{"@base64d", v, err}
@@ -1362,6 +1412,13 @@ func funcDrem(l, r float64) float64 {
 	return x
 }
 
+func funcFdim(l, r float64) float64 {
+	if l <= r {
+		return 0
+	}
+	return l - r
+}
+
 func funcFmax(l, r float64) float64 {
 	if math.IsNaN(l) {
 		return r
@@ -1428,7 +1485,7 @@ func funcInfinite(any) any {
 
 func funcIsfinite(v any) any {
 	x, ok := ToFloat64(v)
-	return ok && !math.IsInf(x, 0)
+	return ok && !math.IsInf(x, 0) && !math.IsNaN(x)
 }
 
 func funcIsinfinite(v any) any {
@@ -1456,15 +1513,16 @@ func funcIsnormal(v any) any {
 // An `allocator` creates new maps and slices, stores the allocated addresses.
 // This allocator is used to reduce allocations on assignment operator (`=`),
 // update-assignment operator (`|=`), and the `map_values`, `del`, `delpaths`
-// functions.
-type allocator map[uintptr]struct{}
+// functions. The keys keep the allocated values alive, so that their addresses
+// are not reused by other values.
+type allocator map[unsafe.Pointer]struct{}
 
 func funcAllocator(any, []any) any {
 	return allocator{}
 }
 
 func (a allocator) allocated(v any) bool {
-	_, ok := a[reflect.ValueOf(v).Pointer()]
+	_, ok := a[reflect.ValueOf(v).UnsafePointer()]
 	return ok
 }
 
@@ -1482,7 +1540,7 @@ func (a allocator) release(v any) {
 func (a allocator) makeObject(l int) map[string]any {
 	v := make(map[string]any, l)
 	if a != nil {
-		a[reflect.ValueOf(v).Pointer()] = struct{}{}
+		a[reflect.ValueOf(v).UnsafePointer()] = struct{}{}
 	}
 	return v
 }
@@ -1490,7 +1548,7 @@ func (a allocator) makeObject(l int) map[string]any {
 func (a allocator) makeArray(l, c int) []any {
 	v := make([]any, l, max(l, c))
 	if a != nil {
-		a[reflect.ValueOf(v).Pointer()] = struct{}{}
+		a[reflect.ValueOf(v).UnsafePointer()] = struct{}{}
 	}
 	return v
 }
@@ -1510,7 +1568,14 @@ func funcSetpathWithAllocator(v any, args []any) any {
 // getpath to keep tracking paths through the call.
 func funcGetpathWithAllocator(v any, args []any) any {
 	w := funcGetpath(v, args[0])
-	args[1].(allocator).release(w)
+	a := args[1].(allocator)
+	a.release(w)
+	// A slice shares the backing array, but its address differs from the array.
+	if p, _ := args[0].([]any); len(p) > 0 && len(a) > 0 {
+		if _, ok := p[len(p)-1].(map[string]any); ok {
+			clear(a)
+		}
+	}
 	return w
 }
 
@@ -1565,7 +1630,7 @@ func delpaths(v, p any, a allocator) any {
 			return &func1WrapError{"delpaths", v, p, err}
 		}
 	}
-	return deleteEmpty(u)
+	return deleteEmpty(u, a)
 }
 
 func update(v any, path []any, n any, a allocator) (any, error) {
@@ -1719,7 +1784,9 @@ func updateArraySlice(v []any, m map[string]any, path []any, n any, a allocator)
 		}
 		return v, nil
 	}
-	u, err := update(v[start:end], path, n, a)
+	// Limit the capacity to the slice so that extending it does not overwrite
+	// the elements after the slice in the backing array.
+	u, err := update(v[start:end:end], path, n, a)
 	if err != nil {
 		return nil, err
 	}
@@ -1752,24 +1819,33 @@ func updateArraySlice(v []any, m map[string]any, path []any, n any, a allocator)
 	}
 }
 
-func deleteEmpty(v any) any {
+// Removes the empty values filled by delpaths. Only the arrays and objects
+// allocated on the update can contain them, and other values are shared with
+// the input value, which may be used concurrently, so they must not be modified.
+func deleteEmpty(v any, a allocator) any {
 	switch v := v.(type) {
 	case struct{}:
 		return nil
 	case map[string]any:
+		if !a.allocated(v) {
+			return v
+		}
 		for k, w := range v {
 			if w == struct{}{} {
 				delete(v, k)
 			} else {
-				v[k] = deleteEmpty(w)
+				v[k] = deleteEmpty(w, a)
 			}
 		}
 		return v
 	case []any:
+		if !a.allocated(v) {
+			return v
+		}
 		var j int
 		for _, w := range v {
 			if w != struct{}{} {
-				v[j] = deleteEmpty(w)
+				v[j] = deleteEmpty(w, a)
 				j++
 			}
 		}
@@ -1807,13 +1883,14 @@ func funcTranspose(v any) any {
 	}
 	var l int
 	for _, vs := range vss {
+		if vs == nil {
+			continue
+		}
 		vs, ok := vs.([]any)
 		if !ok {
 			return &func0TypeError{"transpose", v}
 		}
-		if k := len(vs); l < k {
-			l = k
-		}
+		l = max(l, len(vs))
 	}
 	wss := make([][]any, l)
 	xs := make([]any, l)
@@ -1823,7 +1900,8 @@ func funcTranspose(v any) any {
 		xs[i] = s
 	}
 	for i, vs := range vss {
-		for j, v := range vs.([]any) {
+		vs, _ := vs.([]any)
+		for j, v := range vs {
 			wss[j][i] = v
 		}
 	}
@@ -1867,7 +1945,7 @@ func epochToTime(v float64, loc *time.Location) (time.Time, error) {
 	if !(math.MinInt64 <= i && i < math.MaxInt64) {
 		return time.Time{}, &timeEpochError{}
 	}
-	t := time.Unix(int64(i), int64(f*1e9)).In(loc)
+	t := time.Unix(int64(i), int64(math.Round(f*1e9))).In(loc)
 	if i < 0 && t.Year() > 1970 {
 		return time.Time{}, &timeEpochError{}
 	}
@@ -1969,7 +2047,7 @@ func arrayToTime(a []any, loc *time.Location) (time.Time, error) {
 		}
 		if i == 5 {
 			*p = int(math.Floor(v))
-			nanosecond = int((v - math.Floor(v)) * 1e9)
+			nanosecond = int(math.Round((v - math.Floor(v)) * 1e9))
 		} else {
 			*p, _ = ToInt(a[i])
 		}
@@ -1989,38 +2067,20 @@ func funcMatch(v, re, fs, testing any, cache *sync.Map) any {
 	} else {
 		name = "match"
 	}
-	var flags string
-	if fs != nil {
-		var ok bool
-		flags, ok = fs.(string)
-		if !ok {
-			return &func2TypeError{name, v, re, fs}
-		}
-	}
-	s, ok := v.(string)
-	if !ok {
-		return &func2TypeError{name, v, re, fs}
-	}
-	restr, ok := re.(string)
-	if !ok {
-		return &func2TypeError{name, v, re, fs}
-	}
-	r, err := compileRegexp(restr, flags, cache)
+	s, r, n, err := prepareMatch(name, v, re, fs, cache)
 	if err != nil {
 		return err
 	}
 	if testing == true {
 		return r.MatchString(s)
 	}
-	var n int
-	if strings.ContainsRune(flags, 'g') {
-		n = -1
-	} else {
-		n = 1
-	}
 	xs := r.FindAllStringSubmatchIndex(s, n)
 	res, names := make([]any, len(xs)), r.SubexpNames()
+	// Counts the runes from the previous match, not from the beginning of the
+	// string, to get the offsets of all the matches in linear time in total.
+	var prev, offset int
 	for i, x := range xs {
+		offset, prev = offset+len([]rune(s[prev:x[0]])), x[0]
 		captures := make([]any, (len(x)-2)/2)
 		for j := 1; j < len(x)/2; j++ {
 			var name any
@@ -2038,19 +2098,86 @@ func funcMatch(v, re, fs, testing any, cache *sync.Map) any {
 			}
 			captures[j-1] = map[string]any{
 				"name":   name,
-				"offset": len([]rune(s[:x[j*2]])),
-				"length": len([]rune(s[:x[j*2+1]])) - len([]rune(s[:x[j*2]])),
+				"offset": offset + len([]rune(s[x[0]:x[j*2]])),
+				"length": len([]rune(s[x[j*2]:x[j*2+1]])),
 				"string": s[x[j*2]:x[j*2+1]],
 			}
 		}
 		res[i] = map[string]any{
-			"offset":   len([]rune(s[:x[0]])),
-			"length":   len([]rune(s[:x[1]])) - len([]rune(s[:x[0]])),
+			"offset":   offset,
+			"length":   len([]rune(s[x[0]:x[1]])),
 			"string":   s[x[0]:x[1]],
 			"captures": captures,
 		}
 	}
 	return res
+}
+
+// funcSplits splits the string by the matches of the regular expression. When
+// capturing is true, it returns the named captures of the matches as well.
+func funcSplits(v, re, fs, capturing any, cache *sync.Map) any {
+	s, r, n, err := prepareMatch("match", v, re, fs, cache)
+	if err != nil {
+		return err
+	}
+	xs := r.FindAllStringSubmatchIndex(s, n)
+	res := make([]any, len(xs)+1)
+	var prev int
+	for i, x := range xs {
+		res[i], prev = s[prev:x[0]], x[1]
+	}
+	res[len(xs)] = s[prev:]
+	if capturing != true {
+		return res
+	}
+	captures, names := make([]any, len(xs)), r.SubexpNames()
+	for i, x := range xs {
+		capture := make(map[string]any)
+		for j, name := range names {
+			if name == "" {
+				continue
+			}
+			if x[j*2] < 0 {
+				if _, ok := capture[name]; !ok {
+					capture[name] = nil
+				}
+			} else {
+				capture[name] = s[x[j*2]:x[j*2+1]]
+			}
+		}
+		captures[i] = capture
+	}
+	return []any{res, captures}
+}
+
+func prepareMatch(name string, v, re, fs any, cache *sync.Map) (string, *regexpMatcher, int, error) {
+	var flags string
+	if fs != nil {
+		var ok bool
+		flags, ok = fs.(string)
+		if !ok {
+			return "", nil, 0, &func2TypeError{name, v, re, fs}
+		}
+	}
+	s, ok := v.(string)
+	if !ok {
+		return "", nil, 0, &func2TypeError{name, v, re, fs}
+	}
+	restr, ok := re.(string)
+	if !ok {
+		return "", nil, 0, &func2TypeError{name, v, re, fs}
+	}
+	r, err := compileRegexp(restr, flags, cache)
+	if err != nil {
+		return "", nil, 0, err
+	}
+	var n int
+	if strings.ContainsRune(flags, 'g') {
+		n = -1
+	} else {
+		n = 1
+	}
+	return s, r, n, nil
 }
 
 func compileRegexp(re, flags string, cache *sync.Map) (*regexpMatcher, error) {
@@ -2138,7 +2265,9 @@ func funcCaptures(v any) any {
 	for _, capture := range captures {
 		if capture, ok := capture.(map[string]any); ok {
 			if name, ok := capture["name"].(string); ok {
-				w[name] = capture["string"]
+				if str := capture["string"]; str != nil || w[name] == nil {
+					w[name] = str
+				}
 			}
 		}
 	}

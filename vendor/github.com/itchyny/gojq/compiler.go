@@ -24,6 +24,7 @@ type compiler struct {
 	scopes        []*scopeinfo
 	scopecnt      int
 	regexpCache   sync.Map
+	importing     map[[2]string]struct{}
 }
 
 // Code is a compiled jq query.
@@ -161,6 +162,19 @@ func (c *compiler) compileImport(i *Import) error {
 		c.append(&code{op: opstore, v: c.pushVariable(alias + "::" + alias[1:])})
 		return nil
 	}
+	var meta string
+	if i.Meta != nil {
+		meta = i.Meta.String()
+	}
+	key := [2]string{path, meta}
+	if _, ok := c.importing[key]; ok {
+		return fmt.Errorf("circular import of %q", path)
+	}
+	if c.importing == nil {
+		c.importing = map[[2]string]struct{}{}
+	}
+	c.importing[key] = struct{}{}
+	defer delete(c.importing, key)
 	var q *Query
 	var err error
 	if moduleLoader, ok := c.moduleLoader.(interface {
@@ -342,7 +356,7 @@ func (c *compiler) compileFuncDef(e *FuncDef, builtin bool) error {
 		for _, arg := range e.Args {
 			if arg[0] == '$' {
 				c.appendCodeInfo(arg[1:])
-				w := c.createVariable(arg[1:])
+				w := c.newVariable()
 				c.append(&code{op: opstore, v: w})
 				vis = append(vis, varIndex{arg, w})
 			} else {
@@ -626,7 +640,7 @@ func (c *compiler) compilePattern(vs [][2]int, p *Pattern) ([][2]int, error) {
 				}
 			} else if kv.KeyString != nil {
 				if key = kv.KeyString.Str; key == "" {
-					if err := c.compileString(kv.KeyString, nil); err != nil {
+					if err := c.compileString(kv.KeyString); err != nil {
 						return nil, err
 					}
 				}
@@ -862,9 +876,9 @@ func (c *compiler) compileTerm(e *Term) error {
 	case TermTypeUnary:
 		return c.compileUnary(e.Unary)
 	case TermTypeFormat:
-		return c.compileFormat(e.Format, e.Str)
+		return c.compileFormat(e.Format)
 	case TermTypeString:
-		return c.compileString(e.Str, nil)
+		return c.compileString(e.Str)
 	case TermTypeIf:
 		return c.compileIf(e.If)
 	case TermTypeTry:
@@ -1030,6 +1044,13 @@ func (c *compiler) compileFunc(e *Func) error {
 		case "_match":
 			return c.compileCallInternal(
 				[3]any{c.funcMatch, len(e.Args), e.Name},
+				e.Args,
+				true,
+				-1,
+			)
+		case "_splits":
+			return c.compileCallInternal(
+				[3]any{c.funcSplits, len(e.Args), e.Name},
 				e.Args,
 				true,
 				-1,
@@ -1318,6 +1339,10 @@ func (c *compiler) funcMatch(v any, args []any) any {
 	return funcMatch(v, args[0], args[1], args[2], &c.regexpCache)
 }
 
+func (c *compiler) funcSplits(v any, args []any) any {
+	return funcSplits(v, args[0], args[1], args[2], &c.regexpCache)
+}
+
 func (c *compiler) compileObject(e *Object) error {
 	c.appendCodeInfo(e)
 	if len(e.KeyVals) == 0 {
@@ -1381,7 +1406,7 @@ func (c *compiler) compileObjectKeyVal(v [2]int, kv *ObjectKeyVal) error {
 			}
 		} else {
 			c.append(&code{op: opload, v: v})
-			if err := c.compileString(key, nil); err != nil {
+			if err := c.compileString(key); err != nil {
 				return err
 			}
 			if kv.Val == nil {
@@ -1474,18 +1499,11 @@ func (c *compiler) compileUnary(e *Unary) error {
 	}
 }
 
-func (c *compiler) compileFormat(format string, str *String) error {
-	f := formatToFunc(format)
-	if f == nil {
-		f = &Func{
-			Name: "format",
-			Args: []*Query{{Term: &Term{Type: TermTypeString, Str: &String{Str: format[1:]}}}},
-		}
-	}
-	if str == nil {
-		return c.compileFunc(f)
-	}
-	return c.compileString(str, f)
+func (c *compiler) compileFormat(format string) error {
+	return c.compileString(&String{
+		Format:  format,
+		Queries: []*Query{{Term: &Term{Type: TermTypeIdentity}}},
+	})
 }
 
 func formatToFunc(format string) *Func {
@@ -1515,13 +1533,19 @@ func formatToFunc(format string) *Func {
 	}
 }
 
-func (c *compiler) compileString(s *String, f *Func) error {
+func (c *compiler) compileString(s *String) error {
 	if s.Queries == nil {
 		c.append(&code{op: opconst, v: s.Str})
 		return nil
 	}
-	if f == nil {
-		f = &Func{Name: "tostring"}
+	f := &Func{Name: "tostring"}
+	if s.Format != "" {
+		if f = formatToFunc(s.Format); f == nil {
+			f = &Func{
+				Name: "format",
+				Args: []*Query{{Term: &Term{Type: TermTypeString, Str: &String{Str: s.Format[1:]}}}},
+			}
+		}
 	}
 	var q *Query
 	for _, e := range s.Queries {
