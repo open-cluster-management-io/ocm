@@ -1,3 +1,18 @@
+# v1.107.1 (2026-12-10)
+
+* No change notes available for this release.
+
+# v1.107.0 (2026-12-09)
+
+* **Feature**: Adds support for worker node Certificate Authorities (CA) cluster insights.
+* **Feature**: Build the legacy endpoint partition tables and region regular expressions lazily on first use instead of at package initialization, which reduces startup allocations and binary size.
+* **Feature**: Reduce the size of generated schema code. This does not change client behavior or the exported API.
+
+# v1.106.1 (2026-12-08)
+
+* **Dependency Update**: Update to smithy-go v1.29.0.
+* **Dependency Update**: Updated to the latest SDK module versions
+
 # v1.106.0 (2026-12-01.2)
 
 * **Feature**: Adds workload identity support for EKS Pod Identity associations. Use the new workloadIdentityConfig field to give each workload a SPIFFE ID in addition to its IAM role permissions. The SPIFFE ID is delivered in the workload's AWS credentials, or as an X.509 certificate or JWT.
