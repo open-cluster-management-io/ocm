@@ -1,0 +1,14 @@
+# deploy.sh supplies the image built from lab/headlamp-plugin.
+initContainers:
+  - name: headlamp-ocm
+    imagePullPolicy: IfNotPresent
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 1001
+      readOnlyRootFilesystem: true
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop: ["ALL"]
+    volumeMounts:
+      - name: plugins
+        mountPath: /headlamp-plugins

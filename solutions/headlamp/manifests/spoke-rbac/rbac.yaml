@@ -1,7 +1,3 @@
-# Delivered to each managed cluster as a ManifestWork. Grants the service account
-# that the managed-serviceaccount addon creates on the spoke enough read access for
-# Headlamp to render a cluster, and nothing more.
-#
 # The built-in `view` role covers namespaced resources but deliberately excludes
 # secrets and skips cluster-scoped ones, so the reader role below adds back the
 # cluster-scoped reads Headlamp's overview, node and storage views need.
@@ -42,29 +38,3 @@ rules:
     verbs: ["get", "list", "watch"]
   - nonResourceURLs: ["/version", "/healthz", "/readyz", "/livez", "/api", "/api/*", "/apis", "/apis/*"]
     verbs: ["get"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
-metadata:
-  name: headlamp-cluster-reader
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: headlamp-cluster-reader
-subjects:
-  - kind: ServiceAccount
-    name: headlamp
-    namespace: open-cluster-management-agent-addon
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
-metadata:
-  name: headlamp-view
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: view
-subjects:
-  - kind: ServiceAccount
-    name: headlamp
-    namespace: open-cluster-management-agent-addon
