@@ -1,0 +1,40 @@
+# Only the demo grants a user access to the hub.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: headlamp-demo-reader
+rules:
+  - apiGroups: [""]
+    resources: ["nodes", "namespaces", "pods", "events"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["cluster.open-cluster-management.io"]
+    resources: ["managedclusters", "managedclustersets", "managedclustersetbindings", "placements", "placementdecisions", "addonplacementscores"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["multicluster.x-k8s.io"]
+    resources: ["clusterprofiles"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["work.open-cluster-management.io"]
+    resources: ["manifestworks", "manifestworkreplicasets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["addon.open-cluster-management.io"]
+    resources: ["clustermanagementaddons", "managedclusteraddons", "addontemplates", "addondeploymentconfigs"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["operator.open-cluster-management.io"]
+    resources: ["clustermanagers"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: headlamp-demo-reader
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: headlamp-demo-reader
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: oidc:headlamp-readers

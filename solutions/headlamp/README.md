@@ -12,6 +12,48 @@ connections are available on **Home**.
 
 ![Headlamp Home with the hub, two spokes and local-cluster](assets/cluster-chooser.png)
 
+## Local kind demo
+
+| Command | Result |
+| --- | --- |
+| `./kind-demo.sh up` | Creates `headlamp-hub`, `headlamp-east` and `headlamp-west` with the [OCM development environment](../setup-dev-environment), configures Dex on the hub's Docker network and loads the local OCM plugin image. |
+| `./kind-demo.sh down` | Removes the demo's three kind clusters, Dex container and local state. It leaves the plugin image available for reuse. |
+
+The demo uses Docker, kind, clusteradm, kubectl, Helm, OpenSSL with `-addext` and
+`htpasswd` with bcrypt support. It expects a locally built `local/headlamp-ocm:dev`
+image. From the `lab/headlamp-plugin` directory, the build command is
+`docker build -f build/Dockerfile.base -t local/headlamp-ocm:dev .`
+Set `HEADLAMP_OCM_PLUGIN_IMAGE` to use another local image.
+
+The demo uses its own kubeconfig. The directory below contains the generated
+passwords and client credentials. Keep it private.
+
+```sh
+state="${XDG_STATE_HOME:-$HOME/.local/state}/ocm-headlamp-demo"
+kubectl --kubeconfig "$state/kubeconfig" --context kind-headlamp-hub \
+  -n headlamp port-forward deploy/headlamp 8080:4466
+```
+
+Open [Headlamp](http://127.0.0.1:8080) and choose **hub**. Each connection has its
+own sign-in. Dex listens at `https://dex.localhost:5556/dex` on loopback and uses
+the demo's self-signed certificate in `$state/dex/tls.crt`. The browser must
+resolve `dex.localhost` to loopback and trust that certificate. The demo does
+not change the system trust store.
+
+| Dex user | Password file | Access in the demo |
+| --- | --- | --- |
+| `reader@example.com` | `$state/reader.password` | Reads the hub's fleet, opens Pods on the spokes and follows an AppliedManifestWork back to its ManifestWork. |
+| `guest@example.com` | `$state/guest.password` | Can sign in. The hub denies access to ManagedClusters and the spokes deny access to Pods. |
+
+The demo alone grants the reader group [access on the hub](demo/hub-reader.yaml)
+and access to AppliedManifestWorks on the two spokes. Headlamp uses the same hub URL
+as the Work agents, `https://headlamp-hub-control-plane:6443`, so the plugin can
+verify `spec.hubHash` before linking a Work across clusters.
+
+![The reader can list Pods on headlamp-east](assets/headlamp-east-pods.png)
+
+![The same reader cannot list Secrets](assets/headlamp-east-secrets-denied.png)
+
 ## Existing hub
 
 `./deploy.sh <hub-context> [<cluster>...]` configures the ClusterProfile feature,
@@ -23,7 +65,7 @@ The default hub context is `kind-hub`.
 | --- | --- | --- |
 | `HEADLAMP_READER_GROUP` (required) | `oidc:headlamp-readers` | One group name as the hub authenticates it, including any prefix. Receives [read access](manifests/spoke-rbac/rbac.yaml) and the built-in `view` role on the selected remote spokes. |
 | `HEADLAMP_OCM_PLUGIN_IMAGE` | `registry.example.com/fleet/headlamp-ocm:dev` | Optional image from `lab/headlamp-plugin` that the hub can pull. Its init container copies the plugin to a shared volume. |
-| `HEADLAMP_VALUES` | `/etc/fleet/headlamp-values.yaml` | Additional Helm values for the deployment. |
+| `HEADLAMP_VALUES` | `/etc/fleet/headlamp-values.yaml` | Additional Helm values for the deployment. The kind demo uses these for the Dex address and CA. |
 
 The hub API server must accept the ID tokens issued to Headlamp's OIDC client.
 Register its browser callback, for example `https://headlamp.example.com/oidc-callback`.
