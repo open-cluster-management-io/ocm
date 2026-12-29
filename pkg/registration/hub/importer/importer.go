@@ -2,6 +2,8 @@ package importer
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -41,6 +43,11 @@ import (
 const (
 	klusterletNamespace             = "open-cluster-management-agent"
 	ManagedClusterConditionImported = "ManagedClusterImportSucceeded"
+
+	// KlusterletConfigHashAnnotation is set on an imported managed cluster. Its value is the hash of the
+	// klusterlet chart config applied to the cluster. The klusterlet is applied again when the hash of the
+	// current config differs from it.
+	KlusterletConfigHashAnnotation = "open-cluster-management.io/klusterlet-config-hash"
 
 	// clusterImportConfigSecret is the name of the secret containing cluster import configuration
 	clusterImportConfigSecret = "cluster-import-config"
@@ -120,11 +127,6 @@ func (i *Importer) sync(ctx context.Context, syncCtx factory.SyncContext, cluste
 		return nil
 	}
 
-	// If the cluster is imported, skip the reconcile
-	if meta.IsStatusConditionTrue(cluster.Status.Conditions, ManagedClusterConditionImported) {
-		return nil
-	}
-
 	// get provider from the provider list
 	var provider cloudproviders.Interface
 	for _, p := range i.providers {
@@ -148,6 +150,12 @@ func (i *Importer) sync(ctx context.Context, syncCtx factory.SyncContext, cluste
 		syncCtx.Recorder().Eventf(ctx,
 			"ManagedClusterImported", "managed cluster %s is imported", clusterName)
 	}
+	// reconcile changes either the status or the annotation, never both, so this patch does not carry a
+	// resourceVersion that the status patch has made stale.
+	if _, updatedErr = i.patcher.PatchLabelAnnotations(
+		ctx, newCluster, newCluster.ObjectMeta, cluster.ObjectMeta); updatedErr != nil {
+		return updatedErr
+	}
 	var rqe helpers.RequeueError
 	if err != nil && errors.As(err, &rqe) {
 		syncCtx.Queue().AddAfter(clusterName, rqe.RequeueTime)
@@ -164,6 +172,41 @@ func (i *Importer) reconcile(
 	provider cloudproviders.Interface,
 	cluster *v1.ManagedCluster) (*v1.ManagedCluster, error) {
 	recorderWrapper := commonrecorder.NewEventsRecorderWrapper(ctx, recorder)
+
+	// An imported cluster is reconciled again only when its klusterlet config changes. Render the config
+	// before connecting to the cluster, so that an unchanged cluster costs no connection.
+	imported := meta.IsStatusConditionTrue(cluster.Status.Conditions, ManagedClusterConditionImported)
+	var klusterletChartConfig *chart.KlusterletChartConfig
+	var configHash string
+	if imported {
+		var err error
+		klusterletChartConfig, err = i.renderConfig(ctx, cluster)
+		switch {
+		case apierrors.IsNotFound(err):
+			// The config was removed after the import, e.g. the cluster-import-config secret was deleted.
+			// There is nothing to apply.
+			return cluster, nil
+		case err != nil:
+			setConfigRendererFailed(cluster, err)
+			return cluster, err
+		}
+		configHash, err = klusterletConfigHash(klusterletChartConfig)
+		if err != nil {
+			return cluster, err
+		}
+		appliedHash, recorded := cluster.Annotations[KlusterletConfigHashAnnotation]
+		if !recorded {
+			// The hash is not recorded yet: the cluster was imported by the previous sync, or by a version
+			// that did not record it. Take the current config as the applied one without touching the
+			// cluster, so that upgrading the hub does not re-apply the klusterlet to every cluster.
+			metav1.SetMetaDataAnnotation(&cluster.ObjectMeta, KlusterletConfigHashAnnotation, configHash)
+			return cluster, nil
+		}
+		if appliedHash == configHash {
+			return cluster, nil
+		}
+	}
+
 	clients, err := provider.Clients(ctx, cluster)
 	if err != nil {
 		meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
@@ -186,28 +229,10 @@ func (i *Importer) reconcile(
 		return cluster, nil
 	}
 
-	// render the klusterlet chart config
-	klusterletChartConfig := &chart.KlusterletChartConfig{
-		ReplicaCount:    1,
-		CreateNamespace: true,
-		Klusterlet: chart.KlusterletConfig{
-			Create:      true,
-			ClusterName: cluster.Name,
-			ResourceRequirement: &operatorv1.ResourceRequirement{
-				Type: operatorv1.ResourceQosClassDefault,
-			},
-		},
-	}
-	for _, renderer := range i.renders {
-		klusterletChartConfig, err = renderer(ctx, cluster, klusterletChartConfig)
+	if klusterletChartConfig == nil {
+		klusterletChartConfig, err = i.renderConfig(ctx, cluster)
 		if err != nil {
-			meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
-				Type:   ManagedClusterConditionImported,
-				Status: metav1.ConditionFalse,
-				Reason: "ConfigRendererFailed",
-				Message: fmt.Sprintf("failed to render config. See errors:\n%s",
-					err.Error()),
-			})
+			setConfigRendererFailed(cluster, err)
 			return cluster, err
 		}
 	}
@@ -267,9 +292,59 @@ func (i *Importer) reconcile(
 			Status: metav1.ConditionTrue,
 			Reason: "ImportSucceed",
 		})
+		if imported {
+			metav1.SetMetaDataAnnotation(&cluster.ObjectMeta, KlusterletConfigHashAnnotation, configHash)
+		}
 	}
 
 	return cluster, utilerrors.NewAggregate(errs)
+}
+
+// renderConfig renders the klusterlet chart config of the cluster.
+func (i *Importer) renderConfig(
+	ctx context.Context, cluster *v1.ManagedCluster) (*chart.KlusterletChartConfig, error) {
+	klusterletChartConfig := &chart.KlusterletChartConfig{
+		ReplicaCount:    1,
+		CreateNamespace: true,
+		Klusterlet: chart.KlusterletConfig{
+			Create:      true,
+			ClusterName: cluster.Name,
+			ResourceRequirement: &operatorv1.ResourceRequirement{
+				Type: operatorv1.ResourceQosClassDefault,
+			},
+		},
+	}
+	var err error
+	for _, renderer := range i.renders {
+		klusterletChartConfig, err = renderer(ctx, cluster, klusterletChartConfig)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return klusterletChartConfig, nil
+}
+
+func setConfigRendererFailed(cluster *v1.ManagedCluster, err error) {
+	meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
+		Type:   ManagedClusterConditionImported,
+		Status: metav1.ConditionFalse,
+		Reason: "ConfigRendererFailed",
+		Message: fmt.Sprintf("failed to render config. See errors:\n%s",
+			err.Error()),
+	})
+}
+
+// klusterletConfigHash returns the hash that tells whether the klusterlet chart config has changed.
+// The bootstrap kubeconfig is left out. render-auto issues a new token on every render, and the agent
+// restarts when its bootstrap kubeconfig changes, so counting it would restart the agent on every sync.
+func klusterletConfigHash(config *chart.KlusterletChartConfig) (string, error) {
+	hashed := *config
+	hashed.BootstrapHubKubeConfig = ""
+	data, err := json.Marshal(hashed)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(data)), nil
 }
 
 func ApplyKlusterlet(

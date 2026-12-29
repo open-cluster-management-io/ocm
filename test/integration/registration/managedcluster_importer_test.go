@@ -3,6 +3,7 @@ package registration_test
 import (
 	"fmt"
 
+	"github.com/ghodss/yaml"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/openshift/api"
@@ -189,6 +190,57 @@ var _ = Describe("Cluster Auto Importer", func() {
 					ctx, "klusterlet", metav1.GetOptions{})
 				if err != nil {
 					return err
+				}
+				return nil
+			}, eventuallyTimeout, eventuallyInterval).ShouldNot(HaveOccurred())
+
+			// A config changed before the hash is recorded would be taken as the applied one.
+			By("Wait for the config hash to be recorded")
+			Eventually(func() error {
+				spokeCluster, err := util.GetManagedCluster(clusterClient, managedClusterName)
+				if err != nil {
+					return err
+				}
+				if _, ok := spokeCluster.Annotations[importer.KlusterletConfigHashAnnotation]; !ok {
+					return fmt.Errorf("config hash should be recorded")
+				}
+				return nil
+			}, eventuallyTimeout, eventuallyInterval).ShouldNot(HaveOccurred())
+
+			By("Change the image in the cluster import config")
+			changedImage := "quay.io/open-cluster-management/registration-operator:changed"
+			configSecret, err = kubeClient.CoreV1().Secrets(managedClusterName).Get(
+				ctx, configSecret.Name, metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			config := &chart.KlusterletChartConfig{}
+			Expect(yaml.Unmarshal(configSecret.Data["values.yaml"], config)).NotTo(HaveOccurred())
+			config.Images.Overrides.OperatorImage = changedImage
+			configSecret.Data["values.yaml"], err = yaml.Marshal(config)
+			Expect(err).NotTo(HaveOccurred())
+			_, err = kubeClient.CoreV1().Secrets(managedClusterName).Update(ctx, configSecret, metav1.UpdateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+
+			// the secret is not watched, trigger the capi cluster resource to reconcile again
+			Eventually(func() error {
+				capiCluster, err := dynamicClient.Resource(capi.ClusterAPIGVR).Namespace(managedClusterName).Get(
+					ctx, managedClusterName, metav1.GetOptions{})
+				if err != nil {
+					return err
+				}
+				capiCluster.SetLabels(map[string]string{"config": "changed"})
+				_, err = dynamicClient.Resource(capi.ClusterAPIGVR).Namespace(managedClusterName).Update(
+					ctx, capiCluster, metav1.UpdateOptions{})
+				return err
+			}, eventuallyTimeout, eventuallyInterval).ShouldNot(HaveOccurred())
+
+			Eventually(func() error {
+				klusterlet, err := operatorClient.OperatorV1().Klusterlets().Get(
+					ctx, "klusterlet", metav1.GetOptions{})
+				if err != nil {
+					return err
+				}
+				if klusterlet.Spec.ImagePullSpec != changedImage {
+					return fmt.Errorf("klusterlet should be applied again, image is %s", klusterlet.Spec.ImagePullSpec)
 				}
 				return nil
 			}, eventuallyTimeout, eventuallyInterval).ShouldNot(HaveOccurred())
