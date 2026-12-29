@@ -17,6 +17,7 @@ import (
 	"open-cluster-management.io/sdk-go/pkg/patcher"
 
 	testingcommon "open-cluster-management.io/ocm/pkg/common/testing"
+	"open-cluster-management.io/ocm/pkg/work/helper"
 )
 
 func TestSyncManifestWorkController(t *testing.T) {
@@ -31,6 +32,28 @@ func TestSyncManifestWorkController(t *testing.T) {
 		validateManifestWorkActions        func(t *testing.T, actions []clienttesting.Action)
 		expectedQueueLen                   int
 	}{
+		{
+			name:     "honor final orphan policy for a terminating claim with a changed Work label",
+			workName: "work",
+			work: &workapiv1.ManifestWork{
+				ObjectMeta: metav1.ObjectMeta{Name: "work", Namespace: "cluster1", DeletionTimestamp: &now,
+					Labels: map[string]string{helper.HostingOwnerLabel: "cluster_b"}},
+				Spec: workapiv1.ManifestWorkSpec{DeleteOption: &workapiv1.DeleteOption{PropagationPolicy: workapiv1.DeletePropagationPolicyTypeOrphan}},
+			},
+			appliedWork: &workapiv1.AppliedManifestWork{ObjectMeta: metav1.ObjectMeta{Name: hubHash + "-work", DeletionTimestamp: &now,
+				Labels: map[string]string{helper.HostingOwnerLabel: "cluster_a"}}},
+			validateAppliedManifestWorkActions: func(t *testing.T, actions []clienttesting.Action) {
+				testingcommon.AssertActions(t, actions, "update")
+				applied := actions[0].(clienttesting.UpdateAction).GetObject().(*workapiv1.AppliedManifestWork)
+				policy, err := helper.HostingOrphanPolicy(applied)
+				if err != nil || policy == nil || policy.PropagationPolicy != workapiv1.DeletePropagationPolicyTypeOrphan ||
+					applied.Labels[helper.HostingOwnerLabel] != "cluster_a" {
+					t.Fatalf("owner=%q policy=%v err=%v", applied.Labels[helper.HostingOwnerLabel], policy, err)
+				}
+			},
+			validateManifestWorkActions: testingcommon.AssertNoActions,
+			expectedQueueLen:            1,
+		},
 		{
 			name:     "do nothing when work is not deleting",
 			workName: "work",
@@ -110,6 +133,21 @@ func TestSyncManifestWorkController(t *testing.T) {
 				}
 			},
 			expectedQueueLen: 1,
+		},
+		{
+			name: "record a late hosting claim before deleting its AppliedManifestWork", workName: "work",
+			work: &workapiv1.ManifestWork{ObjectMeta: metav1.ObjectMeta{Name: "work", Namespace: "cluster1", DeletionTimestamp: &now,
+				Labels: map[string]string{helper.HostingOwnerLabel: "test_addon"}}},
+			appliedWork: &workapiv1.AppliedManifestWork{ObjectMeta: metav1.ObjectMeta{Name: hubHash + "-work"}},
+			validateAppliedManifestWorkActions: func(t *testing.T, actions []clienttesting.Action) {
+				testingcommon.AssertActions(t, actions, "update", "delete")
+				updated := actions[0].(clienttesting.UpdateAction).GetObject().(*workapiv1.AppliedManifestWork)
+				if got := helper.ExpectedHostingOwner(updated.Labels); got != "test/addon" {
+					t.Fatalf("finalizer would see owner %q", got)
+				}
+			},
+			validateManifestWorkActions: func(t *testing.T, actions []clienttesting.Action) { testingcommon.AssertActions(t, actions, "patch") },
+			expectedQueueLen:            1,
 		},
 		{
 			name:     "requeue work when applied work is deleting",

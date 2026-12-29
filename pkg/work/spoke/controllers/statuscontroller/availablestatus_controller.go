@@ -44,6 +44,8 @@ const (
 type AvailableStatusController struct {
 	patcher            patcher.Patcher[*workapiv1.ManifestWork, workapiv1.ManifestWorkSpec, workapiv1.ManifestWorkStatus]
 	manifestWorkLister worklister.ManifestWorkNamespaceLister
+	appliedWorkLister  worklister.AppliedManifestWorkLister
+	hubHash            string
 	objectReader       objectreader.ObjectReader
 	statusReader       *statusfeedback.StatusReader
 	conditionReader    *conditions.ConditionReader
@@ -55,6 +57,8 @@ func NewAvailableStatusController(
 	manifestWorkClient workv1client.ManifestWorkInterface,
 	manifestWorkInformer workinformer.ManifestWorkInformer,
 	manifestWorkLister worklister.ManifestWorkNamespaceLister,
+	appliedWorkInformer workinformer.AppliedManifestWorkInformer,
+	hubHash string,
 	conditionReader *conditions.ConditionReader,
 	objectReader objectreader.ObjectReader,
 	maxJSONRawLength int32,
@@ -65,6 +69,8 @@ func NewAvailableStatusController(
 			*workapiv1.ManifestWork, workapiv1.ManifestWorkSpec, workapiv1.ManifestWorkStatus](
 			manifestWorkClient),
 		manifestWorkLister: manifestWorkLister,
+		appliedWorkLister:  appliedWorkInformer.Lister(),
+		hubHash:            hubHash,
 		syncInterval:       syncInterval,
 		objectReader:       objectReader,
 		statusReader:       statusfeedback.NewStatusReader().WithMaxJsonRawLength(maxJSONRawLength),
@@ -73,6 +79,8 @@ func NewAvailableStatusController(
 
 	return factory.New().
 		WithInformersQueueKeysFunc(queue.QueueKeyByMetaName, manifestWorkInformer.Informer()).
+		WithFilteredEventsInformersQueueKeysFunc(helper.AppliedManifestworkQueueKeyFunc(hubHash),
+			helper.AppliedManifestworkHubHashFilter(hubHash), appliedWorkInformer.Informer()).
 		WithSync(controller.sync).ToController(controllerName)
 }
 
@@ -83,8 +91,7 @@ func (c *AvailableStatusController) sync(ctx context.Context, controllerContext 
 	// sync a particular manifestwork
 	manifestWork, err := c.manifestWorkLister.Get(manifestWorkName)
 	if errors.IsNotFound(err) {
-		// work not found, could have been deleted, do nothing.
-		return nil
+		return c.objectReader.PruneWorkInformers(manifestWorkName, nil)
 	}
 	if err != nil {
 		return fmt.Errorf("unable to fetch manifestwork %q: %w", manifestWorkName, err)
@@ -94,7 +101,21 @@ func (c *AvailableStatusController) sync(ctx context.Context, controllerContext 
 	logger = logging.SetLogTracingByObject(logger, manifestWork)
 	ctx = klog.NewContext(ctx, logger)
 
-	err = c.syncManifestWork(ctx, controllerContext, manifestWork)
+	appliedWork, err := c.appliedWorkLister.Get(fmt.Sprintf("%s-%s", c.hubHash, manifestWorkName))
+	var expectedOwner string
+	switch {
+	case errors.IsNotFound(err):
+		if helper.ExpectedHostingOwner(manifestWork.Labels) != "" {
+			// Wait for the spoke to record the claim before observing it.
+			return c.objectReader.PruneWorkInformers(manifestWorkName, nil)
+		}
+	case err != nil:
+		return err
+	default:
+		expectedOwner = helper.ExpectedHostingOwner(appliedWork.Labels)
+	}
+
+	err = c.syncManifestWork(ctx, controllerContext, manifestWork, expectedOwner)
 	if err != nil {
 		return fmt.Errorf("unable to sync manifestwork %q: %w", manifestWork.Name, err)
 	}
@@ -104,7 +125,7 @@ func (c *AvailableStatusController) sync(ctx context.Context, controllerContext 
 	return nil
 }
 
-func (c *AvailableStatusController) syncManifestWork(ctx context.Context, controllerContext factory.SyncContext, originalManifestWork *workapiv1.ManifestWork) error {
+func (c *AvailableStatusController) syncManifestWork(ctx context.Context, controllerContext factory.SyncContext, originalManifestWork *workapiv1.ManifestWork, expectedOwner string) error {
 	manifestWork := originalManifestWork.DeepCopy()
 
 	// do nothing when finalizer is not added.
@@ -113,23 +134,63 @@ func (c *AvailableStatusController) syncManifestWork(ctx context.Context, contro
 	}
 
 	// wait until work has the applied condition.
-	if cond := meta.FindStatusCondition(manifestWork.Status.Conditions, workapiv1.WorkApplied); cond == nil {
+	applied := meta.FindStatusCondition(manifestWork.Status.Conditions, workapiv1.WorkApplied)
+	if applied == nil {
 		return nil
 	}
 
+	ownerChanged := expectedOwner != helper.ExpectedHostingOwner(manifestWork.Labels) || applied.Reason == helper.HostingOwnerChanged
+	claim := expectedOwner != "" || ownerChanged
+	if claim && !manifestWork.DeletionTimestamp.IsZero() {
+		return c.objectReader.PruneWorkInformers(manifestWork.Name, nil)
+	}
+	var claimWatches []workapiv1.ManifestResourceMeta
 	// handle status condition of manifests
 	// TODO revist this controller since this might bring races when user change the manifests in spec.
 	for index, manifest := range manifestWork.Status.ResourceStatus.Manifests {
-		obj, availableStatusCondition, err := c.objectReader.Get(ctx, manifest.ResourceMeta)
+		var obj *unstructured.Unstructured
+		var availableStatusCondition metav1.Condition
+		var err error
+		if !ownerChanged {
+			obj, availableStatusCondition, err = c.objectReader.Get(ctx, manifest.ResourceMeta)
+		}
 		manifestConditions := &manifestWork.Status.ResourceStatus.Manifests[index].Conditions
+		option := helper.FindManifestConfiguration(manifest.ResourceMeta, manifestWork.Spec.ManifestConfigs)
+		if ownerChanged || (expectedOwner != "" && obj != nil && obj.GetAnnotations()[helper.HostingAddonAnnotation] != expectedOwner) {
+			// Foreign resources cannot supply feedback or satisfy a Complete rule for this claim.
+			blocked := metav1.Condition{Status: metav1.ConditionUnknown, Reason: helper.HostingResourceConflict,
+				Message: "Cannot observe a resource for a different hosting owner", ObservedGeneration: manifestWork.Generation}
+			if ownerChanged {
+				blocked.Reason = helper.HostingOwnerChanged
+				blocked.Message = "Cannot observe resources until the Work hosting owner matches the recorded owner"
+			}
+			ruleReason := "ConditionRule" + blocked.Reason
+			blocked.Type = workapiv1.ManifestAvailable
+			meta.SetStatusCondition(manifestConditions, blocked)
+			blocked.Type = statusFeedbackConditionType
+			meta.SetStatusCondition(manifestConditions, blocked)
+			manifestWork.Status.ResourceStatus.Manifests[index].StatusFeedbacks.Values = nil
+			if option != nil {
+				for _, rule := range option.ConditionRules {
+					blocked.Type = rule.Condition
+					blocked.Reason = ruleReason
+					meta.SetStatusCondition(manifestConditions, blocked)
+				}
+			}
+			conditions.PruneConditionsGeneratedByConditionRules(manifestConditions, manifestWork.Generation)
+			continue
+		}
+		watch := option != nil && option.FeedbackScrapeType == workapiv1.FeedbackWatchType
+		if claim && watch {
+			claimWatches = append(claimWatches, manifest.ResourceMeta)
+		}
 		meta.SetStatusCondition(manifestConditions, availableStatusCondition)
 		if err != nil {
 			// skip getting status values if resource is not available.
 			continue
 		}
 
-		option := helper.FindManifestConfiguration(manifest.ResourceMeta, manifestWork.Spec.ManifestConfigs)
-		if option != nil && option.FeedbackScrapeType == workapiv1.FeedbackWatchType {
+		if watch {
 			if err := c.objectReader.RegisterInformer(ctx, manifestWork.Name, manifest.ResourceMeta, controllerContext.Queue()); err != nil {
 				utilruntime.HandleErrorWithContext(ctx, err, "failed to register informer")
 			}
@@ -150,6 +211,13 @@ func (c *AvailableStatusController) syncManifestWork(ctx context.Context, contro
 
 		// Update manifest conditions according to condition rules
 		c.evaluateConditionRules(ctx, manifestConditions, obj, option, manifestWork.Generation)
+	}
+
+	if claim {
+		// ReadOnly and failed claims may have feedback watches without ever acquiring a UID.
+		if err := c.objectReader.PruneWorkInformers(manifestWork.Name, claimWatches); err != nil {
+			return err
+		}
 	}
 
 	// aggregate condtions generated by rules and update work conditions

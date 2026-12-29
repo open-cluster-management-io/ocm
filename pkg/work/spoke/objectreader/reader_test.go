@@ -872,3 +872,48 @@ func TestIndexWorkByResource(t *testing.T) {
 		})
 	}
 }
+
+func TestPruneObservationOnlyWatches(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	workInformer := workinformers.NewSharedInformerFactory(fakeworkclient.NewSimpleClientset(), 0).Work().V1().ManifestWorks()
+	reader, err := NewOptions().NewObjectReader(fakedynamic.NewSimpleDynamicClient(scheme), workInformer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queue := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]())
+	t.Cleanup(queue.ShutDown)
+	first := workapiv1.ManifestResourceMeta{Version: "v1", Resource: "configmaps", Namespace: "default", Name: "one"}
+	second := first
+	second.Name = "two"
+	for _, watch := range []struct {
+		work string
+		meta workapiv1.ManifestResourceMeta
+	}{{"a", first}, {"a", second}, {"b", first}} {
+		if err := reader.RegisterInformer(t.Context(), watch.work, watch.meta, queue); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := reader.(*objectReader)
+	key := informerKey{GroupVersionResource: schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}, namespace: "default"}
+	if err := reader.PruneWorkInformers("a", []workapiv1.ManifestResourceMeta{second}); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.informers[key].registrations) != 2 {
+		t.Fatal("expected the retained watch and the other Work's watch")
+	}
+	if err := reader.PruneWorkInformers("a", nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.informers[key].registrations) != 1 {
+		t.Fatal("deleting one Work must keep the other Work's registration")
+	}
+	if err := reader.PruneWorkInformers("b", nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.informers) != 0 {
+		t.Fatal("last registration should release the informer")
+	}
+}

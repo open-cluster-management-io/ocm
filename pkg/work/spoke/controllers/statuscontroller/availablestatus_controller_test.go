@@ -22,6 +22,7 @@ import (
 
 	testingcommon "open-cluster-management.io/ocm/pkg/common/testing"
 	"open-cluster-management.io/ocm/pkg/features"
+	"open-cluster-management.io/ocm/pkg/work/helper"
 	"open-cluster-management.io/ocm/pkg/work/spoke/conditions"
 	"open-cluster-management.io/ocm/pkg/work/spoke/objectreader"
 	"open-cluster-management.io/ocm/pkg/work/spoke/spoketesting"
@@ -92,7 +93,7 @@ func TestSyncManifestWork(t *testing.T) {
 			validateActions: testingcommon.AssertNoActions,
 		},
 		{
-			name: "build status with existing resource",
+			name: "update status of a completed ordinary Work even when the new hub has no AppliedManifestWork",
 			existingResources: []runtime.Object{
 				testingcommon.NewUnstructuredSecret("ns1", "n1", false, "ns1-n1"),
 			},
@@ -102,6 +103,8 @@ func TestSyncManifestWork(t *testing.T) {
 			workConditions: []metav1.Condition{
 				{
 					Type: workapiv1.WorkApplied,
+				}, {
+					Type: workapiv1.WorkComplete, Status: metav1.ConditionTrue,
 				},
 			},
 			validateActions: func(t *testing.T, actions []clienttesting.Action) {
@@ -208,6 +211,8 @@ func TestSyncManifestWork(t *testing.T) {
 			fakeClient := fakeworkclient.NewSimpleClientset(testingWork)
 			fakeDynamicClient := fakedynamic.NewSimpleDynamicClient(runtime.NewScheme(), c.existingResources...)
 			informerFactory := workinformers.NewSharedInformerFactory(fakeClient, 0)
+			workInformers := informerFactory.Work().V1()
+			utilruntime.Must(workInformers.ManifestWorks().Informer().GetStore().Add(testingWork))
 			r, err := objectreader.NewOptions().NewObjectReader(fakeDynamicClient, informerFactory.Work().V1().ManifestWorks())
 			if err != nil {
 				t.Fatal(err)
@@ -218,10 +223,13 @@ func TestSyncManifestWork(t *testing.T) {
 				patcher: patcher.NewPatcher[
 					*workapiv1.ManifestWork, workapiv1.ManifestWorkSpec, workapiv1.ManifestWorkStatus](
 					fakeClient.WorkV1().ManifestWorks(testingWork.Namespace)),
+				manifestWorkLister: workInformers.ManifestWorks().Lister().ManifestWorks(testingWork.Namespace),
+				appliedWorkLister:  workInformers.AppliedManifestWorks().Lister(), hubHash: "newhub",
 				objectReader: r,
 			}
 
-			err = controller.syncManifestWork(t.Context(), syncCtx, testingWork)
+			t.Cleanup(syncCtx.Queue().ShutDown)
+			err = controller.sync(t.Context(), syncCtx, testingWork.Name)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -567,7 +575,7 @@ func TestStatusFeedback(t *testing.T) {
 				objectReader: r,
 			}
 
-			err = controller.syncManifestWork(t.Context(), syncCtx, testingWork)
+			err = controller.syncManifestWork(t.Context(), syncCtx, testingWork, "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -897,7 +905,7 @@ func TestConditionRules(t *testing.T) {
 			}
 
 			syncCtx := testingcommon.NewFakeSyncContext(t, testingWork.Namespace)
-			err = controller.syncManifestWork(t.Context(), syncCtx, testingWork)
+			err = controller.syncManifestWork(t.Context(), syncCtx, testingWork, "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1112,7 +1120,7 @@ func TestRegisterUnregisterInformersBasedOnFeedbackType(t *testing.T) {
 				statusReader:    statusfeedback.NewStatusReader(),
 			}
 
-			err = controller.syncManifestWork(t.Context(), syncCtx, testingWork)
+			err = controller.syncManifestWork(t.Context(), syncCtx, testingWork, "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1122,4 +1130,54 @@ func TestRegisterUnregisterInformersBasedOnFeedbackType(t *testing.T) {
 			// completes without error, which indirectly validates the registration logic.
 		})
 	}
+}
+
+func TestStatusUsesPinnedHostingOwnerAfterLabelChange(t *testing.T) {
+	work, _ := spoketesting.NewManifestWork(0)
+	work.Labels = map[string]string{helper.HostingOwnerLabel: "cluster_b"}
+	work.Finalizers = []string{workapiv1.ManifestWorkFinalizer}
+	work.Status.Conditions = []metav1.Condition{{Type: workapiv1.WorkApplied, Status: metav1.ConditionTrue}}
+	manifest := newManifest("", "v1", "secrets", "ns1", "n1")
+	manifest.StatusFeedbacks.Values = []workapiv1.FeedbackValue{{Name: "previous"}}
+	work.Status.ResourceStatus.Manifests = []workapiv1.ManifestCondition{manifest}
+	work.Spec.ManifestConfigs = []workapiv1.ManifestConfigOption{{
+		ResourceIdentifier: workapiv1.ResourceIdentifier{Resource: "secrets", Namespace: "ns1", Name: "n1"},
+		ConditionRules:     []workapiv1.ConditionRule{{Type: workapiv1.CelConditionExpressionsType, Condition: workapiv1.ManifestComplete, CelExpressions: []string{"true"}}},
+	}}
+	applied := spoketesting.NewAppliedManifestWork("hub", 0, "applied")
+	applied.Labels = map[string]string{helper.HostingOwnerLabel: "cluster_a"}
+	foreign := testingcommon.NewUnstructuredSecret("ns1", "n1", false, "foreign")
+	foreign.SetAnnotations(map[string]string{helper.HostingAddonAnnotation: "cluster/b"})
+	dynamic := fakedynamic.NewSimpleDynamicClient(runtime.NewScheme(), foreign)
+	client := fakeworkclient.NewSimpleClientset(work, applied)
+	informers := workinformers.NewSharedInformerFactory(client, 0).Work().V1()
+	utilruntime.Must(informers.ManifestWorks().Informer().GetStore().Add(work))
+	utilruntime.Must(informers.AppliedManifestWorks().Informer().GetStore().Add(applied))
+	reader, err := objectreader.NewOptions().NewObjectReader(dynamic, informers.ManifestWorks())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := AvailableStatusController{
+		patcher:            patcher.NewPatcher[*workapiv1.ManifestWork, workapiv1.ManifestWorkSpec, workapiv1.ManifestWorkStatus](client.WorkV1().ManifestWorks(work.Namespace)),
+		manifestWorkLister: informers.ManifestWorks().Lister().ManifestWorks(work.Namespace),
+		appliedWorkLister:  informers.AppliedManifestWorks().Lister(), hubHash: "hub", objectReader: reader,
+	}
+	queue := testingcommon.NewFakeSyncContext(t, work.Name)
+	t.Cleanup(queue.Queue().ShutDown)
+	if err := c.sync(t.Context(), queue, work.Name); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := client.WorkV1().ManifestWorks(work.Namespace).Get(t.Context(), work.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := updated.Status.ResourceStatus.Manifests[0]
+	if len(got.StatusFeedbacks.Values) != 0 || !hasStatusCondition(got.Conditions, workapiv1.ManifestComplete, metav1.ConditionUnknown) ||
+		meta.IsStatusConditionTrue(updated.Status.Conditions, workapiv1.WorkComplete) {
+		t.Fatalf("unexpected feedback or completion after owner change: %+v", updated.Status)
+	}
+	if available := meta.FindStatusCondition(got.Conditions, workapiv1.ManifestAvailable); available == nil || available.Reason != helper.HostingOwnerChanged {
+		t.Fatalf("expected Work owner mismatch, got %v", available)
+	}
+	testingcommon.AssertNoActions(t, dynamic.Actions())
 }

@@ -24,6 +24,7 @@ import (
 
 	testingcommon "open-cluster-management.io/ocm/pkg/common/testing"
 	"open-cluster-management.io/ocm/pkg/work/helper"
+	"open-cluster-management.io/ocm/pkg/work/spoke/apply"
 	"open-cluster-management.io/ocm/pkg/work/spoke/objectreader"
 	"open-cluster-management.io/ocm/pkg/work/spoke/spoketesting"
 )
@@ -347,4 +348,41 @@ func (r *testReconciler) reconcile(_ context.Context,
 	amw *workapiv1.AppliedManifestWork,
 	_ []applyResult) (*workapiv1.ManifestWork, *workapiv1.AppliedManifestWork, []applyResult, error) {
 	return mw, amw, r.results, nil
+}
+
+func TestRejectedClaimDoesNotReplaceTrackedUID(t *testing.T) {
+	id := workapiv1.ResourceIdentifier{Resource: "secrets", Namespace: "ns", Name: "claim"}
+	replacement := testingcommon.NewUnstructuredSecret("ns", "claim", false, "new")
+	result := applyResult{resourceMeta: workapiv1.ManifestResourceMeta{Version: "v1", Resource: id.Resource, Name: id.Name, Namespace: id.Namespace},
+		Result: replacement, Error: &apply.HostingOwnerConflictError{Expected: "cluster/addon", Observed: "other/addon"}}
+	r := &appliedManifestWorkReconciler{}
+	uid, err := r.getUIDFromResult(t.Context(), result, map[workapiv1.ResourceIdentifier]types.UID{id: "old"}, id)
+	if err != nil || uid != "old" {
+		t.Fatalf("on replacement: uid=%q err=%v", uid, err)
+	}
+	result.Result = nil
+	uid, err = r.getUIDFromResult(t.Context(), result, map[workapiv1.ResourceIdentifier]types.UID{}, id)
+	if err != nil || uid != "" {
+		t.Fatalf("on first rejection: uid=%q err=%v", uid, err)
+	}
+}
+
+func TestInvalidSiblingRetainsAcquiredClaimUIDAndPreviousResources(t *testing.T) {
+	work, _ := spoketesting.NewManifestWork(0)
+	work.Status.Conditions = []metav1.Condition{{Type: workapiv1.WorkApplied, Status: metav1.ConditionFalse}}
+	applied := spoketesting.NewAppliedManifestWork("hub", 0, "amw")
+	applied.Labels = map[string]string{helper.HostingOwnerLabel: "cluster_addon"}
+	previous := workapiv1.AppliedManifestResourceMeta{Version: "v1", UID: "old", ResourceIdentifier: workapiv1.ResourceIdentifier{Resource: "secrets", Name: "previous"}}
+	applied.Status.AppliedResources = []workapiv1.AppliedManifestResourceMeta{previous}
+	acquired := applyResult{resourceMeta: workapiv1.ManifestResourceMeta{Resource: "secrets", Version: "v1", Name: "new"},
+		Result: testingcommon.NewUnstructuredSecret("", "new", false, "new-uid")}
+	r := &appliedManifestWorkReconciler{}
+	_, updated, _, err := r.reconcile(t.Context(), nil, work, applied, []applyResult{acquired, {}})
+	if err == nil {
+		t.Fatal("expected unresolved sibling to fail reconciliation")
+	}
+	got := updated.Status.AppliedResources
+	if len(got) != 2 || got[0].UID != "new-uid" || got[1] != previous {
+		t.Fatalf("incomplete tracking after sibling failure: %+v", got)
+	}
 }
