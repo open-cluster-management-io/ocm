@@ -39,6 +39,38 @@ func TestSync(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// patchedCluster returns the content of the only patch.
+	patchedCluster := func(t *testing.T, actions []clienttesting.Action) *clusterv1.ManagedCluster {
+		testingcommon.AssertActions(t, actions, "patch")
+		managedCluster := &clusterv1.ManagedCluster{}
+		if err := json.Unmarshal(actions[0].(clienttesting.PatchAction).GetPatch(), managedCluster); err != nil {
+			t.Fatal(err)
+		}
+		return managedCluster
+	}
+	// assertHashPatched asserts that the only patch sets the config hash and leaves the conditions.
+	assertHashPatched := func(t *testing.T, actions []clienttesting.Action, hash string) {
+		managedCluster := patchedCluster(t, actions)
+		if managedCluster.Annotations[KlusterletConfigHashAnnotation] != hash {
+			t.Errorf("expected config hash %q but got %v", hash, managedCluster.Annotations)
+		}
+		if len(managedCluster.Status.Conditions) != 0 {
+			t.Errorf("expected conditions unchanged but got %v", managedCluster.Status.Conditions)
+		}
+	}
+	// assertNotImported asserts that the only patch turns the condition to false and leaves the config hash.
+	assertNotImported := func(t *testing.T, actions []clienttesting.Action) {
+		managedCluster := patchedCluster(t, actions)
+		if !meta.IsStatusConditionFalse(managedCluster.Status.Conditions, ManagedClusterConditionImported) {
+			t.Errorf("expected managed cluster to be not imported")
+		}
+		if _, ok := managedCluster.Annotations[KlusterletConfigHashAnnotation]; ok {
+			t.Errorf("expected config hash unchanged but got %v", managedCluster.Annotations)
+		}
+	}
+
+	// noClients in the cases below would turn the condition to false if the importer connected to the
+	// cluster.
 	cases := []struct {
 		name     string
 		provider *fakeProvider
@@ -49,29 +81,32 @@ func TestSync(t *testing.T) {
 		validate func(t *testing.T, actions []clienttesting.Action)
 	}{
 		{
+			name:     "mark the config hash pending before the import",
+			provider: &fakeProvider{isOwned: true, noClients: true},
+			key:      "cluster1",
+			cluster:  newCluster("cluster1", "", false),
+			validate: func(t *testing.T, actions []clienttesting.Action) {
+				assertHashPatched(t, actions, klusterletConfigHashPending)
+			},
+		},
+		{
 			name:     "import succeed",
 			provider: &fakeProvider{isOwned: true},
 			key:      "cluster1",
-			cluster:  &clusterv1.ManagedCluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster1"}},
+			cluster:  newCluster("cluster1", klusterletConfigHashPending, false),
 			validate: func(t *testing.T, actions []clienttesting.Action) {
-				testingcommon.AssertActions(t, actions, "patch", "patch")
-				patch := actions[0].(clienttesting.PatchAction).GetPatch()
-				managedCluster := &clusterv1.ManagedCluster{}
-				err := json.Unmarshal(patch, managedCluster)
-				if err != nil {
-					t.Fatal(err)
-				}
+				assertHashPatched(t, actions, configHash)
+			},
+		},
+		{
+			name:     "imported once the config hash is recorded",
+			provider: &fakeProvider{isOwned: true, noClients: true},
+			key:      "cluster1",
+			cluster:  newCluster("cluster1", configHash, false),
+			validate: func(t *testing.T, actions []clienttesting.Action) {
+				managedCluster := patchedCluster(t, actions)
 				if !meta.IsStatusConditionTrue(managedCluster.Status.Conditions, ManagedClusterConditionImported) {
 					t.Errorf("expected managed cluster to be imported")
-				}
-				patch = actions[1].(clienttesting.PatchAction).GetPatch()
-				managedCluster = &clusterv1.ManagedCluster{}
-				err = json.Unmarshal(patch, managedCluster)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if managedCluster.Annotations[KlusterletConfigHashAnnotation] != configHash {
-					t.Errorf("expected config hash %q but got %v", configHash, managedCluster.Annotations)
 				}
 			},
 		},
@@ -106,88 +141,58 @@ func TestSync(t *testing.T) {
 			name:     "clients for remote cluster is not generated with requeue error",
 			provider: &fakeProvider{isOwned: true, noClients: true, kubeConfigErr: helpers.NewRequeueError("test", 1*time.Minute)},
 			key:      "cluster1",
-			cluster:  &clusterv1.ManagedCluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster1"}},
-			validate: func(t *testing.T, actions []clienttesting.Action) {
-				testingcommon.AssertActions(t, actions, "patch")
-				patch := actions[0].(clienttesting.PatchAction).GetPatch()
-				managedCluster := &clusterv1.ManagedCluster{}
-				err := json.Unmarshal(patch, managedCluster)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if !meta.IsStatusConditionFalse(managedCluster.Status.Conditions, ManagedClusterConditionImported) {
-					t.Errorf("expected managed cluster to be imported")
-				}
-			},
+			cluster:  newCluster("cluster1", klusterletConfigHashPending, false),
+			validate: assertNotImported,
 		},
 		{
 			name:     "clients for remote cluster is not generated",
 			provider: &fakeProvider{isOwned: true, noClients: true},
 			key:      "cluster1",
-			cluster:  &clusterv1.ManagedCluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster1"}},
-			validate: func(t *testing.T, actions []clienttesting.Action) {
-				testingcommon.AssertActions(t, actions, "patch")
-				patch := actions[0].(clienttesting.PatchAction).GetPatch()
-				managedCluster := &clusterv1.ManagedCluster{}
-				err := json.Unmarshal(patch, managedCluster)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if !meta.IsStatusConditionFalse(managedCluster.Status.Conditions, ManagedClusterConditionImported) {
-					t.Errorf("expected managed cluster to be imported")
-				}
-			},
+			cluster:  newCluster("cluster1", klusterletConfigHashPending, false),
+			validate: assertNotImported,
 		},
 		{
-			// noClients would turn the condition to false if the importer connected to the cluster.
 			name:     "imported cluster without config hash",
 			provider: &fakeProvider{isOwned: true, noClients: true},
 			key:      "cluster1",
-			cluster:  newImportedCluster("cluster1", nil),
+			cluster:  newCluster("cluster1", "", true),
 			validate: func(t *testing.T, actions []clienttesting.Action) {
-				testingcommon.AssertActions(t, actions, "patch")
-				patch := actions[0].(clienttesting.PatchAction).GetPatch()
-				managedCluster := &clusterv1.ManagedCluster{}
-				err := json.Unmarshal(patch, managedCluster)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if managedCluster.Annotations[KlusterletConfigHashAnnotation] != configHash {
-					t.Errorf("expected config hash %q but got %v", configHash, managedCluster.Annotations)
-				}
-				if len(managedCluster.Status.Conditions) != 0 {
-					t.Errorf("expected conditions unchanged but got %v", managedCluster.Status.Conditions)
-				}
+				assertHashPatched(t, actions, configHash)
 			},
 		},
 		{
 			name:     "imported cluster with unchanged config",
 			provider: &fakeProvider{isOwned: true, noClients: true},
 			key:      "cluster1",
-			cluster: newImportedCluster(
-				"cluster1", map[string]string{KlusterletConfigHashAnnotation: configHash}),
+			cluster:  newCluster("cluster1", configHash, true),
 			validate: func(t *testing.T, actions []clienttesting.Action) {
 				testingcommon.AssertNoActions(t, actions)
 			},
 		},
 		{
 			name:     "imported cluster with changed config",
+			provider: &fakeProvider{isOwned: true, noClients: true},
+			key:      "cluster1",
+			cluster:  newCluster("cluster1", "old", true),
+			validate: func(t *testing.T, actions []clienttesting.Action) {
+				assertHashPatched(t, actions, klusterletConfigHashPending)
+			},
+		},
+		{
+			name:     "imported cluster with changed config is applied again",
 			provider: &fakeProvider{isOwned: true},
 			key:      "cluster1",
-			cluster: newImportedCluster(
-				"cluster1", map[string]string{KlusterletConfigHashAnnotation: "old"}),
+			cluster:  newCluster("cluster1", klusterletConfigHashPending, true),
 			validate: func(t *testing.T, actions []clienttesting.Action) {
-				testingcommon.AssertActions(t, actions, "patch")
-				patch := actions[0].(clienttesting.PatchAction).GetPatch()
-				managedCluster := &clusterv1.ManagedCluster{}
-				err := json.Unmarshal(patch, managedCluster)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if managedCluster.Annotations[KlusterletConfigHashAnnotation] != configHash {
-					t.Errorf("expected config hash %q but got %v", configHash, managedCluster.Annotations)
-				}
+				assertHashPatched(t, actions, configHash)
 			},
+		},
+		{
+			name:     "imported cluster with changed config but clients are not generated",
+			provider: &fakeProvider{isOwned: true, noClients: true},
+			key:      "cluster1",
+			cluster:  newCluster("cluster1", klusterletConfigHashPending, true),
+			validate: assertNotImported,
 		},
 		{
 			name:     "imported cluster whose config is removed",
@@ -198,9 +203,8 @@ func TestSync(t *testing.T) {
 					return nil, apierrors.NewNotFound(corev1.Resource("secrets"), "cluster-import-config")
 				},
 			},
-			key: "cluster1",
-			cluster: newImportedCluster(
-				"cluster1", map[string]string{KlusterletConfigHashAnnotation: configHash}),
+			key:     "cluster1",
+			cluster: newCluster("cluster1", configHash, true),
 			validate: func(t *testing.T, actions []clienttesting.Action) {
 				testingcommon.AssertNoActions(t, actions)
 			},
@@ -214,34 +218,11 @@ func TestSync(t *testing.T) {
 					return nil, errors.New("failed to render")
 				},
 			},
-			key: "cluster1",
-			cluster: newImportedCluster(
-				"cluster1", map[string]string{KlusterletConfigHashAnnotation: configHash}),
+			key:     "cluster1",
+			cluster: newCluster("cluster1", configHash, true),
 			wantErr: true,
 			validate: func(t *testing.T, actions []clienttesting.Action) {
 				testingcommon.AssertNoActions(t, actions)
-			},
-		},
-		{
-			name:     "imported cluster with changed config but clients are not generated",
-			provider: &fakeProvider{isOwned: true, noClients: true},
-			key:      "cluster1",
-			cluster: newImportedCluster(
-				"cluster1", map[string]string{KlusterletConfigHashAnnotation: "old"}),
-			validate: func(t *testing.T, actions []clienttesting.Action) {
-				testingcommon.AssertActions(t, actions, "patch")
-				patch := actions[0].(clienttesting.PatchAction).GetPatch()
-				managedCluster := &clusterv1.ManagedCluster{}
-				err := json.Unmarshal(patch, managedCluster)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if !meta.IsStatusConditionFalse(managedCluster.Status.Conditions, ManagedClusterConditionImported) {
-					t.Errorf("expected managed cluster to be not imported")
-				}
-				if _, ok := managedCluster.Annotations[KlusterletConfigHashAnnotation]; ok {
-					t.Errorf("expected config hash unchanged but got %v", managedCluster.Annotations)
-				}
 			},
 		},
 	}
@@ -263,10 +244,6 @@ func TestSync(t *testing.T) {
 				patcher: patcher.NewPatcher[
 					*clusterv1.ManagedCluster, clusterv1.ManagedClusterSpec, clusterv1.ManagedClusterStatus](
 					clusterClient.ClusterV1().ManagedClusters()),
-				annotationPatcher: patcher.NewPatcher[
-					*clusterv1.ManagedCluster, clusterv1.ManagedClusterSpec, clusterv1.ManagedClusterStatus](
-					clusterClient.ClusterV1().ManagedClusters()).
-					WithOptions(patcher.PatchOptions{IgnoreResourceVersion: true}),
 			}
 			err := importer.sync(t.Context(), testingcommon.NewFakeSyncContext(t, c.key), c.key)
 			if (err != nil) != c.wantErr {
@@ -311,6 +288,21 @@ func TestKlusterletConfigHash(t *testing.T) {
 	}) == base {
 		t.Errorf("expected the image to change the hash")
 	}
+	multiHub := func(kubeConfig string) chart.KlusterletChartConfig {
+		return chart.KlusterletChartConfig{
+			MultiHubBootstrapHubKubeConfigs: []chart.BootStrapKubeConfig{{Name: "hub1", KubeConfig: kubeConfig}},
+		}
+	}
+	config := multiHub(kubeconfig("https://hub", "token1"))
+	if hash(config) != hash(multiHub(kubeconfig("https://hub", "token2"))) {
+		t.Errorf("expected the token of a multi-hub kubeconfig not to change the hash")
+	}
+	if hash(config) == hash(multiHub(kubeconfig("https://hub2", "token1"))) {
+		t.Errorf("expected the server of a multi-hub kubeconfig to change the hash")
+	}
+	if config.MultiHubBootstrapHubKubeConfigs[0].KubeConfig != kubeconfig("https://hub", "token1") {
+		t.Errorf("expected the hashed config to keep its token")
+	}
 	// a kubeconfig that cannot be parsed is compared as it is
 	if hash(chart.KlusterletChartConfig{BootstrapHubKubeConfig: "abc"}) ==
 		hash(chart.KlusterletChartConfig{BootstrapHubKubeConfig: "abd"}) {
@@ -318,19 +310,22 @@ func TestKlusterletConfigHash(t *testing.T) {
 	}
 }
 
-func newImportedCluster(name string, annotations map[string]string) *clusterv1.ManagedCluster {
-	return &clusterv1.ManagedCluster{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Annotations: annotations},
-		Status: clusterv1.ManagedClusterStatus{
-			Conditions: []metav1.Condition{
-				{
-					Type:   ManagedClusterConditionImported,
-					Status: metav1.ConditionTrue,
-					Reason: "ImportSucceed",
-				},
-			},
-		},
+// newCluster returns a managed cluster with the config hash annotation, if any, and the import condition.
+func newCluster(name, configHash string, imported bool) *clusterv1.ManagedCluster {
+	cluster := &clusterv1.ManagedCluster{ObjectMeta: metav1.ObjectMeta{Name: name}}
+	if len(configHash) > 0 {
+		cluster.Annotations = map[string]string{KlusterletConfigHashAnnotation: configHash}
 	}
+	if imported {
+		cluster.Status.Conditions = []metav1.Condition{
+			{
+				Type:   ManagedClusterConditionImported,
+				Status: metav1.ConditionTrue,
+				Reason: "ImportSucceed",
+			},
+		}
+	}
+	return cluster
 }
 
 type fakeProvider struct {
