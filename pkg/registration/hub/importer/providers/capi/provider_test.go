@@ -99,7 +99,7 @@ func TestClients(t *testing.T) {
 			name:    "capi cluster not provisioned",
 			cluster: &clusterv1.ManagedCluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster1"}},
 			capiObjects: []runtime.Object{
-				testingcommon.NewUnstructuredWithContent("cluster.x-k8s.io/v1beta1", "Cluster", "cluster1", "cluster1",
+				testingcommon.NewUnstructuredWithContent("cluster.x-k8s.io/v1beta2", "Cluster", "cluster1", "cluster1",
 					map[string]interface{}{
 						"status": map[string]interface{}{
 							"phase": "Provisioning",
@@ -112,7 +112,7 @@ func TestClients(t *testing.T) {
 			name:    "secret not found",
 			cluster: &clusterv1.ManagedCluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster1"}},
 			capiObjects: []runtime.Object{
-				testingcommon.NewUnstructuredWithContent("cluster.x-k8s.io/v1beta1", "Cluster", "cluster1", "cluster1",
+				testingcommon.NewUnstructuredWithContent("cluster.x-k8s.io/v1beta2", "Cluster", "cluster1", "cluster1",
 					map[string]interface{}{
 						"status": map[string]interface{}{
 							"phase": "Provisioned",
@@ -126,7 +126,7 @@ func TestClients(t *testing.T) {
 			name:    "secret found with invalid key",
 			cluster: &clusterv1.ManagedCluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster1"}},
 			capiObjects: []runtime.Object{
-				testingcommon.NewUnstructuredWithContent("cluster.x-k8s.io/v1beta1", "Cluster", "cluster1", "cluster1",
+				testingcommon.NewUnstructuredWithContent("cluster.x-k8s.io/v1beta2", "Cluster", "cluster1", "cluster1",
 					map[string]interface{}{
 						"status": map[string]interface{}{
 							"phase": "Provisioned",
@@ -148,7 +148,7 @@ func TestClients(t *testing.T) {
 			name:    "build client successfully",
 			cluster: &clusterv1.ManagedCluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster1"}},
 			capiObjects: []runtime.Object{
-				testingcommon.NewUnstructuredWithContent("cluster.x-k8s.io/v1beta1", "Cluster", "cluster1", "cluster1",
+				testingcommon.NewUnstructuredWithContent("cluster.x-k8s.io/v1beta2", "Cluster", "cluster1", "cluster1",
 					map[string]interface{}{
 						"status": map[string]interface{}{
 							"phase": "Provisioned",
@@ -241,7 +241,7 @@ func TestIsManagedClusterOwner(t *testing.T) {
 			name: "by cluster name",
 			capiObjects: []runtime.Object{
 				testingcommon.NewUnstructured(
-					"cluster.x-k8s.io/v1beta1", "Cluster", "cluster1", "cluster1")},
+					"cluster.x-k8s.io/v1beta2", "Cluster", "cluster1", "cluster1")},
 			cluster: &clusterv1.ManagedCluster{
 				ObjectMeta: metav1.ObjectMeta{Name: "cluster1"},
 			},
@@ -251,7 +251,7 @@ func TestIsManagedClusterOwner(t *testing.T) {
 			name: "by cluster annotation",
 			capiObjects: []runtime.Object{
 				testingcommon.NewUnstructured(
-					"cluster.x-k8s.io/v1beta1", "Cluster", "capi", "cluster1")},
+					"cluster.x-k8s.io/v1beta2", "Cluster", "capi", "cluster1")},
 			cluster: &clusterv1.ManagedCluster{
 				ObjectMeta: metav1.ObjectMeta{
 					Name: "cluster2",
@@ -266,7 +266,7 @@ func TestIsManagedClusterOwner(t *testing.T) {
 			name: "by cluster annotation",
 			capiObjects: []runtime.Object{
 				testingcommon.NewUnstructured(
-					"cluster.x-k8s.io/v1beta1", "Cluster", "capi", "cluster2")},
+					"cluster.x-k8s.io/v1beta2", "Cluster", "capi", "cluster2")},
 			cluster: &clusterv1.ManagedCluster{
 				ObjectMeta: metav1.ObjectMeta{
 					Name: "cluster2",
