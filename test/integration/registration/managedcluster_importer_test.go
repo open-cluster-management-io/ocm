@@ -194,8 +194,7 @@ var _ = Describe("Cluster Auto Importer", func() {
 				return nil
 			}, eventuallyTimeout, eventuallyInterval).ShouldNot(HaveOccurred())
 
-			// A config changed before the hash is recorded would be taken as the applied one.
-			By("Wait for the config hash to be recorded")
+			By("Check the config hash is recorded")
 			Eventually(func() error {
 				spokeCluster, err := util.GetManagedCluster(clusterClient, managedClusterName)
 				if err != nil {
