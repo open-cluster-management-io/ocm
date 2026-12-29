@@ -1,11 +1,14 @@
 package ssarcontroller
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	authorizationv1 "k8s.io/api/authorization/v1"
@@ -18,12 +21,15 @@ import (
 	fakekube "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/kubernetes/scheme"
 	clienttesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	clientcmdlatest "k8s.io/client-go/tools/clientcmd/api/latest"
+	"k8s.io/client-go/util/workqueue"
 
 	fakeoperatorclient "open-cluster-management.io/api/client/operator/clientset/versioned/fake"
 	operatorinformers "open-cluster-management.io/api/client/operator/informers/externalversions"
 	operatorapiv1 "open-cluster-management.io/api/operator/v1"
+	"open-cluster-management.io/sdk-go/pkg/basecontroller/factory"
 	"open-cluster-management.io/sdk-go/pkg/patcher"
 
 	testingcommon "open-cluster-management.io/ocm/pkg/common/testing"
@@ -126,6 +132,103 @@ func newTestController(t *testing.T, klusterlet *operatorapiv1.Klusterlet, objec
 	}
 }
 
+func TestSSARInformerEvents(t *testing.T) {
+	t.Run("unset interval", func(t *testing.T) {
+		testSSARInformerEvents(t, 0, 5*time.Minute)
+	})
+	t.Run("custom interval", func(t *testing.T) {
+		testSSARInformerEvents(t, 2*time.Minute, 2*time.Minute)
+	})
+}
+
+func testSSARInformerEvents(t *testing.T, interval, wantDelay time.Duration) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		klusterlet := newKlusterlet("klusterlet", "test", "cluster1")
+		secret := newSecret(helpers.HubKubeConfig, "test")
+		kube := fakekube.NewSimpleClientset(secret)
+		operator := fakeoperatorclient.NewSimpleClientset(klusterlet)
+		kubeFactory := kubeinformers.NewSharedInformerFactory(kube, 5*time.Minute)
+		operatorFactory := operatorinformers.NewSharedInformerFactory(operator, 5*time.Minute)
+		secrets := kubeFactory.Core().V1().Secrets()
+		klusterlets := operatorFactory.Operator().V1().Klusterlets()
+		controller := NewKlusterletSSARController(kube, operator.OperatorV1().Klusterlets(), klusterlets,
+			map[string]corev1informers.SecretInformer{
+				helpers.HubKubeConfig:             secrets,
+				helpers.BootstrapHubKubeConfig:    secrets,
+				helpers.ExternalManagedKubeConfig: secrets,
+			}, interval)
+		queue := controller.SyncContext().Queue()
+		defer queue.ShutDown()
+
+		// Other controllers still receive periodic updates from both informers.
+		var resyncs atomic.Int32
+		for _, informer := range []cache.SharedInformer{klusterlets.Informer(), secrets.Informer()} {
+			if _, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+				UpdateFunc: func(_, _ any) { resyncs.Add(1) },
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		operatorFactory.Start(ctx.Done())
+		kubeFactory.Start(ctx.Done())
+		expectQueued := func() {
+			t.Helper()
+			synctest.Wait()
+			if queue.Len() != 1 {
+				t.Fatalf("expected one queued Klusterlet, got %d", queue.Len())
+			}
+			key, _ := queue.Get()
+			queue.Done(key)
+			if key != klusterlet.Name {
+				t.Fatalf("unexpected queue key %q", key)
+			}
+		}
+		expectQueued()
+		time.Sleep(5 * time.Minute)
+		synctest.Wait()
+		if resyncs.Load() != 2 || queue.Len() != 0 {
+			t.Fatalf("got %d resyncs and %d queued checks, want 2 and 0", resyncs.Load(), queue.Len())
+		}
+		secret.ResourceVersion = "2"
+		if _, err := kube.CoreV1().Secrets("test").Update(ctx, secret, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		expectQueued()
+		klusterlet.ResourceVersion = "2"
+		if _, err := operator.OperatorV1().Klusterlets().Update(ctx, klusterlet, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		expectQueued()
+
+		// Callers that bypass the CLI leave the interval unset. A zero delay
+		// would continuously requeue the key while the kubeconfig is missing.
+		recorder := &requeueRecorder{}
+		if err := controller.Sync(ctx, recorder, klusterlet.Name); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if recorder.delay != wantDelay {
+			t.Errorf("requeue delay = %v, want %v", recorder.delay, wantDelay)
+		}
+	})
+}
+
+type requeueRecorder struct {
+	factory.SyncContext
+	workqueue.TypedRateLimitingInterface[string]
+	delay time.Duration
+}
+
+func (r *requeueRecorder) Queue() workqueue.TypedRateLimitingInterface[string] { return r }
+
+func (r *requeueRecorder) AddAfter(_ string, delay time.Duration) {
+	if r.delay == 0 || delay < r.delay {
+		r.delay = delay
+	}
+}
+
 func TestSync(t *testing.T) {
 	response := &serverResponse{}
 	apiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -191,6 +294,7 @@ func TestSync(t *testing.T) {
 		allowToOperateManagedClusterStatus bool
 		allowToOperateManifestWorks        bool
 		expectedConditions                 []metav1.Condition
+		expectedDelay                      time.Duration
 	}{
 		{
 			name: "No bootstrap secret",
@@ -261,6 +365,21 @@ func TestSync(t *testing.T) {
 			},
 		},
 		{
+			name: "Hub permissions pending with a functional bootstrap secret",
+			object: []runtime.Object{
+				newSecretWithKubeConfig(helpers.BootstrapHubKubeConfig, "test", newKubeConfig(apiServerHost)),
+				newSecretWithKubeConfig(helpers.HubKubeConfig, "test", newKubeConfig(apiServerHost)),
+			},
+			allowToOperateManagedClusters:      true,
+			allowToOperateManagedClusterStatus: true,
+			allowToOperateManifestWorks:        false,
+			klusterlet:                         newKlusterlet("testklusterlet", "test", "cluster1"),
+			expectedConditions: []metav1.Condition{
+				testinghelper.NamedCondition(operatorapiv1.ConditionHubConnectionDegraded, "BootstrapSecretFunctional,HubKubeConfigUnauthorized", metav1.ConditionTrue),
+			},
+			expectedDelay: SSARReSyncTime,
+		},
+		{
 			name: "Operator functional",
 			object: []runtime.Object{
 				newSecretWithKubeConfig(helpers.BootstrapHubKubeConfig, "test", newKubeConfig(apiServerHost)),
@@ -273,13 +392,15 @@ func TestSync(t *testing.T) {
 			expectedConditions: []metav1.Condition{
 				testinghelper.NamedCondition(operatorapiv1.ConditionHubConnectionDegraded, "HubConnectionFunctional", metav1.ConditionFalse),
 			},
+			expectedDelay: 30 * time.Minute,
 		},
 	}
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			controller := newTestController(t, c.klusterlet, c.object...)
-			syncContext := testingcommon.NewFakeSyncContext(t, c.klusterlet.Name)
+			controller.controller.checkInterval = 30 * time.Minute
+			syncContext := &requeueRecorder{}
 
 			response.allowToOperateManagedClusters = c.allowToOperateManagedClusters
 			response.allowToOperateManagedClusterStatus = c.allowToOperateManagedClusterStatus
@@ -293,6 +414,14 @@ func TestSync(t *testing.T) {
 			// wait util goroutine is done
 			for controller.controller.inSSARChecking(c.klusterlet.Name) {
 				time.Sleep(time.Second * 1)
+			}
+
+			wantDelay := c.expectedDelay
+			if wantDelay == 0 {
+				wantDelay = 5 * time.Minute
+			}
+			if syncContext.delay != wantDelay {
+				t.Errorf("got requeue delay %v, want %v", syncContext.delay, wantDelay)
 			}
 
 			operatorActions := controller.operatorClient.Actions()

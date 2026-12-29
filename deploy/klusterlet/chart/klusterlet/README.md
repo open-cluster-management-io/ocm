@@ -43,6 +43,17 @@ helm install klusterlet --version <version> ocm/klusterlet \
 > You can create the `bootstrap-hub-kubeconfig` secret in the `open-cluster-management-agent` namespace
 > after install the chart without setting `bootstrapHubKubeConfig`.
 
+### Tune hub kubeconfig permission checks
+
+The klusterlet operator checks hub permissions every five minutes by default.
+On metered links, use `--set hubKubeConfigCheckInterval=30m` when installing the operator.
+This sets `--hub-kubeconfig-check-interval=30m` on the operator Deployment.
+The interval applies to every Klusterlet managed by that operator.
+
+A longer interval can delay reporting a permission change made only on the hub.
+Changes to the Klusterlet or its kubeconfig Secrets still trigger checks immediately.
+Failed checks retain their shorter retry intervals.
+
 ### Run klusterlet on Hosted mode
 
 Install the Chart on the hosting cluster:

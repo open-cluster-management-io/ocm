@@ -88,6 +88,9 @@ affinity:
 # enableSyncLabels is to enable the feature which can sync the labels from klusterlet to all agent resources.
 enableSyncLabels: false
 
+# Leave empty for the operator default (5m). Set a duration such as 30m on metered links.
+hubKubeConfigCheckInterval: ""
+
 # The content of the kubeConfig for the hub cluster. Can be set via --set-file bootstrapHubKubeConfig=<path to hub cluster kubeConfig file>
 # or set the kubeConfig content directly here.
 # bootstrapHubKubeConfig: |
