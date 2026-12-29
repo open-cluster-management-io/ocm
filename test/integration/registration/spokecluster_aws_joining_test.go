@@ -140,7 +140,10 @@ var _ = Describe("Joining Process for aws flow", Ordered, func() {
 					return fmt.Errorf("user exec plugin command is invalid")
 				}
 
-				hubClusterAccountId, hubClusterName := helpers.GetAwsAccountIdAndClusterName(hubClusterArn)
+				hubClusterAccountId, hubClusterName, err := helpers.GetAwsAccountIdAndClusterName(hubClusterArn)
+				if err != nil {
+					return err
+				}
 				awsRegion := helpers.GetAwsRegion(hubClusterArn)
 
 				if !contains(hubUser.Exec.Args, fmt.Sprintf("arn:aws:iam::%s:role/ocm-hub-%s", hubClusterAccountId, managedClusterRoleSuffix)) ||

@@ -1095,9 +1095,10 @@ func TestAWSIrsaAuthInSingletonModeWithInvalidClusterArns(t *testing.T) {
 		objects...)
 
 	err := controller.controller.sync(t.Context(), syncContext, "klusterlet")
-	if err != nil {
-		assert.Equal(t, err.Error(), "HubClusterArn arn:aws:bks:us-west-2:123456789012:cluster/hub-cluster1 is not well formed")
+	if err == nil {
+		t.Fatal("expected an error for a hub ARN that is not an EKS cluster")
 	}
+	assert.Contains(t, err.Error(), "HubClusterArn")
 
 }
 
@@ -2739,9 +2740,48 @@ func TestManagedClusterIamRoleArn(t *testing.T) {
 					ManagedClusterArn: c.managedClusterArn,
 				},
 			}
-			roleArn := managedClusterIamRole.arn()
+			roleArn, roleSuffix, err := managedClusterIamRole.arn()
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !strings.HasSuffix(roleArn, roleSuffix) {
+				t.Errorf("expected role arn %q to end with the role suffix %q", roleArn, roleSuffix)
+			}
 			if !strings.HasPrefix(roleArn, c.expectedPrefix) {
 				t.Errorf("expected role arn to start with %q, but got %q", c.expectedPrefix, roleArn)
+			}
+		})
+	}
+}
+
+func TestManagedClusterIamRoleArnRejectsMalformedArns(t *testing.T) {
+	cases := []struct {
+		name              string
+		hubClusterArn     string
+		managedClusterArn string
+	}{
+		{
+			name:              "malformed managed cluster arn",
+			hubClusterArn:     "arn:aws:eks:us-west-2:123456789012:cluster/hub-cluster1",
+			managedClusterArn: "not-an-arn",
+		},
+		{
+			name:              "hub arn that is not an eks cluster",
+			hubClusterArn:     "arn:aws:bks:us-west-2:123456789012:cluster/hub-cluster1",
+			managedClusterArn: "arn:aws:eks:us-west-2:123456789013:cluster/managed-cluster1",
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			managedClusterIamRole := &ManagedClusterIamRole{
+				AwsIrsa: &AwsIrsa{
+					HubClusterArn:     c.hubClusterArn,
+					ManagedClusterArn: c.managedClusterArn,
+				},
+			}
+			if roleArn, roleSuffix, err := managedClusterIamRole.arn(); err == nil {
+				t.Errorf("expected an error, got role arn %q and suffix %q", roleArn, roleSuffix)
 			}
 		})
 	}

@@ -1884,7 +1884,11 @@ func TestGetIdentityCreatorRoleAndTags(t *testing.T) {
 					},
 				},
 			}
-			if roleArn := getIdentityCreatorRoleAndTags(cm); roleArn != c.expected {
+			roleArn, err := getIdentityCreatorRoleAndTags(cm)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if roleArn != c.expected {
 				t.Errorf("expected role arn %q, but got %q", c.expected, roleArn)
 			}
 		})

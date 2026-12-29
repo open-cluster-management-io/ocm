@@ -3,6 +3,7 @@ package helpers
 import (
 	"crypto/md5" // #nosec G501
 	"encoding/hex"
+	"fmt"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws/arn"
@@ -12,22 +13,46 @@ import (
 // cluster ARN carries no parsable partition.
 const DefaultAwsPartition = "aws"
 
-// GetAwsAccountIdAndClusterName Parses aws accountId and cluster-name from clusterArn
+// GetAwsAccountIdAndClusterName parses the aws accountId and cluster-name from an EKS clusterArn
 // e.g. if clusterArn is arn:aws:eks:us-west-2:123456789012:cluster/hub-cluster1
-// accountId is 123456789012 and clusterName is hub-cluster1
-func GetAwsAccountIdAndClusterName(clusterArn string) (string, string) {
-	clusterStringParts := strings.Split(clusterArn, ":")
-	clusterName := strings.Split(clusterStringParts[5], "/")[1]
-	awsAccountId := clusterStringParts[4]
-	return awsAccountId, clusterName
+// accountId is 123456789012 and clusterName is hub-cluster1.
+// An error is returned when clusterArn is not an EKS cluster ARN, so callers never act on
+// empty identifiers derived from malformed input.
+func GetAwsAccountIdAndClusterName(clusterArn string) (string, string, error) {
+	parsedArn, err := arn.Parse(clusterArn)
+	if err != nil {
+		return "", "", fmt.Errorf("invalid EKS cluster ARN %q: %w", clusterArn, err)
+	}
+	if parsedArn.Partition == "" {
+		return "", "", fmt.Errorf("invalid EKS cluster ARN %q: partition is empty", clusterArn)
+	}
+	if parsedArn.Service != "eks" {
+		return "", "", fmt.Errorf("invalid EKS cluster ARN %q: service is %q, expected \"eks\"", clusterArn, parsedArn.Service)
+	}
+	if parsedArn.Region == "" {
+		return "", "", fmt.Errorf("invalid EKS cluster ARN %q: region is empty", clusterArn)
+	}
+	if parsedArn.AccountID == "" {
+		return "", "", fmt.Errorf("invalid EKS cluster ARN %q: account id is empty", clusterArn)
+	}
+	resourceType, clusterName, found := strings.Cut(parsedArn.Resource, "/")
+	if !found || resourceType != "cluster" || clusterName == "" || strings.Contains(clusterName, "/") {
+		return "", "", fmt.Errorf("invalid EKS cluster ARN %q: resource must be cluster/<name>", clusterArn)
+	}
+	return parsedArn.AccountID, clusterName, nil
 }
 
-// GetAwsRegion Parses aws accountId and cluster-name from clusterArn
+// GetAwsRegion Parses aws region from clusterArn
 // e.g. if clusterArn is arn:aws:eks:us-west-2:123456789012:cluster/hub-cluster1
-// awsRegion is us-west-2
+// awsRegion is us-west-2.
+// When clusterArn does not parse, an empty string is returned instead of panicking so a
+// malformed ARN cannot crash the controller.
 func GetAwsRegion(clusterArn string) string {
-	clusterStringParts := strings.Split(clusterArn, ":")
-	return clusterStringParts[3]
+	parsedArn, err := arn.Parse(clusterArn)
+	if err != nil {
+		return ""
+	}
+	return parsedArn.Region
 }
 
 // GetAwsPartition parses the aws partition from clusterArn.

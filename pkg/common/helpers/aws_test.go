@@ -5,12 +5,142 @@ import (
 )
 
 func TestGetAwsAccountIdAndClusterName(t *testing.T) {
-
-	awsAccountId, clusterName := GetAwsAccountIdAndClusterName("arn:aws:eks:us-west-2:123456789012:cluster/hub-cluster")
-	if awsAccountId != "123456789012" && clusterName != "hub-cluster" {
-		t.Errorf("awsAccountId and cluster id are not valid")
+	cases := []struct {
+		name              string
+		clusterArn        string
+		expectedAccountId string
+		expectedCluster   string
+		expectErr         bool
+	}{
+		{
+			name:              "valid arn",
+			clusterArn:        "arn:aws:eks:us-west-2:123456789012:cluster/hub-cluster",
+			expectedAccountId: "123456789012",
+			expectedCluster:   "hub-cluster",
+		},
+		{
+			name:              "valid govcloud arn",
+			clusterArn:        "arn:aws-us-gov:eks:us-gov-west-1:123456789012:cluster/hub-cluster",
+			expectedAccountId: "123456789012",
+			expectedCluster:   "hub-cluster",
+		},
+		{
+			name:       "empty arn",
+			clusterArn: "",
+			expectErr:  true,
+		},
+		{
+			name:       "malformed arn",
+			clusterArn: "not-an-arn",
+			expectErr:  true,
+		},
+		{
+			name:       "non-eks service",
+			clusterArn: "arn:aws:iam::123456789012:cluster/hub-cluster",
+			expectErr:  true,
+		},
+		{
+			name:       "empty partition",
+			clusterArn: "arn::eks:us-west-2:123456789012:cluster/hub-cluster",
+			expectErr:  true,
+		},
+		{
+			name:       "empty region",
+			clusterArn: "arn:aws:eks::123456789012:cluster/hub-cluster",
+			expectErr:  true,
+		},
+		{
+			name:       "empty partition and region",
+			clusterArn: "arn::eks::123456789012:cluster/hub-cluster",
+			expectErr:  true,
+		},
+		{
+			name:       "cluster name with slash",
+			clusterArn: "arn:aws:eks:us-west-2:123456789012:cluster/a/b",
+			expectErr:  true,
+		},
+		{
+			name:       "empty account id",
+			clusterArn: "arn:aws:eks:us-west-2::cluster/hub-cluster",
+			expectErr:  true,
+		},
+		{
+			name:       "resource without cluster name",
+			clusterArn: "arn:aws:eks:us-west-2:123456789012:cluster",
+			expectErr:  true,
+		},
+		{
+			name:       "resource with empty cluster name",
+			clusterArn: "arn:aws:eks:us-west-2:123456789012:cluster/",
+			expectErr:  true,
+		},
+		{
+			name:       "non-cluster resource",
+			clusterArn: "arn:aws:eks:us-west-2:123456789012:nodegroup/hub-cluster/ng/abc",
+			expectErr:  true,
+		},
 	}
 
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			awsAccountId, clusterName, err := GetAwsAccountIdAndClusterName(c.clusterArn)
+			if c.expectErr {
+				if err == nil {
+					t.Fatalf("expected an error, got accountId %q and clusterName %q", awsAccountId, clusterName)
+				}
+				if awsAccountId != "" || clusterName != "" {
+					t.Errorf("expected empty values on error, got accountId %q and clusterName %q", awsAccountId, clusterName)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if awsAccountId != c.expectedAccountId {
+				t.Errorf("expected accountId %q, but got %q", c.expectedAccountId, awsAccountId)
+			}
+			if clusterName != c.expectedCluster {
+				t.Errorf("expected clusterName %q, but got %q", c.expectedCluster, clusterName)
+			}
+		})
+	}
+}
+
+func TestGetAwsRegion(t *testing.T) {
+	cases := []struct {
+		name       string
+		clusterArn string
+		expected   string
+	}{
+		{
+			name:       "valid arn",
+			clusterArn: "arn:aws:eks:us-west-2:123456789012:cluster/hub-cluster",
+			expected:   "us-west-2",
+		},
+		{
+			name:       "valid govcloud arn",
+			clusterArn: "arn:aws-us-gov:eks:us-gov-west-1:123456789012:cluster/hub-cluster",
+			expected:   "us-gov-west-1",
+		},
+		{
+			name:       "empty arn returns empty string instead of panicking",
+			clusterArn: "",
+			expected:   "",
+		},
+		{
+			name:       "malformed arn returns empty string instead of panicking",
+			clusterArn: "not-an-arn",
+			expected:   "",
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if region := GetAwsRegion(c.clusterArn); region != c.expected {
+				t.Errorf("expected region %q, but got %q", c.expected, region)
+			}
+		})
+	}
 }
 
 func TestGetAwsPartition(t *testing.T) {
