@@ -2,59 +2,76 @@
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")" || exit 1
 
-set -e
+set -eo pipefail
 
 hubctx="${1:-kind-hub}"
 shift || true
 clusters=("$@")
+namespace=headlamp
+clusterset=headlamp
+cluster_proxy_version=0.12.0
+headlamp_version=0.47.0
 
-msa_name="headlamp"
-namespace="headlamp"
-clusterset="headlamp"
-cluster_proxy_version="0.12.0"
-msa_version="0.11.0"
-headlamp_version="0.45.0"
+hub_kubectl() {
+    kubectl --context "$hubctx" "$@"
+}
 
-kubectl config use-context "${hubctx}"
+: "${HEADLAMP_READER_GROUP:?Set HEADLAMP_READER_GROUP to the OIDC group as recognized by the hub}"
+if [[ "$HEADLAMP_READER_GROUP" == system:* || "$HEADLAMP_READER_GROUP" == *,* ]]; then
+    echo "Specify a single non-system OIDC reader group." >&2
+    exit 1
+fi
+# Check the inputs before changing the hub. Print only missing key names.
+missing=$(hub_kubectl -n "$namespace" get secret headlamp-oidc -o go-template='
+{{- if not .data.OIDC_CLIENT_ID}} OIDC_CLIENT_ID{{end}}
+{{- if not .data.OIDC_CLIENT_SECRET}} OIDC_CLIENT_SECRET{{end}}
+{{- if not .data.OIDC_ISSUER_URL}} OIDC_ISSUER_URL{{end}}
+{{- if not .data.OIDC_SCOPES}} OIDC_SCOPES{{end}}')
+if [ -n "$missing" ]; then
+    echo "Missing keys in $namespace/headlamp-oidc:$missing" >&2
+    exit 1
+fi
 
 echo "Enabling the ClusterProfile feature gate on the hub"
-if kubectl get clustermanager cluster-manager \
-    -o jsonpath='{.spec.registrationConfiguration.featureGates[*].feature}' | grep -qw ClusterProfile; then
+mode=$(hub_kubectl get clustermanager cluster-manager \
+    -o jsonpath='{.spec.registrationConfiguration.featureGates[?(@.feature=="ClusterProfile")].mode}')
+if [ "$mode" = Disable ]; then
+    echo "ClusterProfile is explicitly disabled on $hubctx." >&2
+    exit 1
+elif [ "$mode" = Enable ]; then
     echo "  already enabled"
-elif [ -n "$(kubectl get clustermanager cluster-manager \
+elif [ -n "$(hub_kubectl get clustermanager cluster-manager \
     -o jsonpath='{.spec.registrationConfiguration.featureGates}')" ]; then
     # Append, so gates the hub already has stay put.
-    kubectl patch clustermanager cluster-manager --type=json \
+    hub_kubectl patch clustermanager cluster-manager --type=json \
         -p='[{"op":"add","path":"/spec/registrationConfiguration/featureGates/-","value":{"feature":"ClusterProfile","mode":"Enable"}}]'
 else
     # No featureGates array to append to -- a JSON patch would fail with "doc is
     # missing path". A merge patch creates the array, and registrationConfiguration
     # with it, leaving that object's other fields alone.
-    kubectl patch clustermanager cluster-manager --type=merge \
+    hub_kubectl patch clustermanager cluster-manager --type=merge \
         -p='{"spec":{"registrationConfiguration":{"featureGates":[{"feature":"ClusterProfile","mode":"Enable"}]}}}'
 fi
 
 echo "Waiting for the ClusterProfile CRD (the operator has to roll the registration controller first)"
 for _ in $(seq 1 60); do
-    if kubectl get crd clusterprofiles.multicluster.x-k8s.io >/dev/null 2>&1; then
+    if hub_kubectl get crd clusterprofiles.multicluster.x-k8s.io >/dev/null 2>&1; then
         break
     fi
     sleep 5
 done
-kubectl wait --for=condition=Established crd/clusterprofiles.multicluster.x-k8s.io --timeout=60s
+hub_kubectl wait --for=condition=Established crd/clusterprofiles.multicluster.x-k8s.io --timeout=60s
 
-echo "Creating the ${namespace} namespace, ManagedClusterSet and binding"
-kubectl apply -f manifests/clusterset.yaml
+echo "Creating the ManagedClusterSet and binding"
+hub_kubectl apply -f manifests/clusterset.yaml
 
-# Every cluster the set selects gets a ClusterProfile, and every ClusterProfile
-# needs a ManagedServiceAccount or Headlamp will list the cluster and then fail
-# to reach it. Default to covering the whole set rather than a fixed list.
+# By default, wait for every selected profile before granting access.
 if [ ${#clusters[@]} -eq 0 ]; then
     # Resolve the set's membership the way the registration controller does:
     # either the exclusive clusterset label, or the set's own label selector
     # rendered into kubectl selector syntax.
     # shellcheck disable=SC2016 # $first/$k/$v belong to the Go template, not the shell
-    selector=$(kubectl get managedclusterset "${clusterset}" -o go-template='
+    selector=$(hub_kubectl get managedclusterset "${clusterset}" -o go-template='
 {{- if eq .spec.clusterSelector.selectorType "ExclusiveClusterSetLabel" -}}
 cluster.open-cluster-management.io/clusterset={{.metadata.name}}
 {{- else if .spec.clusterSelector.labelSelector -}}
@@ -71,11 +88,7 @@ cluster.open-cluster-management.io/clusterset={{.metadata.name}}
 {{- end -}}
 {{- end -}}')
 
-    # Not piped into sort directly: a pipeline reports the exit status of its last
-    # command, so a failed query would look like an empty -- but successful -- read
-    # and be reported below as an empty cluster set rather than as the API error or
-    # malformed selector it actually is.
-    if ! expected=$(kubectl get managedclusters -l "${selector}" \
+    if ! expected=$(hub_kubectl get managedclusters -l "${selector}" \
         -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}'); then
         echo "Failed to list managed clusters with selector '${selector}'," \
             "derived from the ${clusterset} ManagedClusterSet." >&2
@@ -97,7 +110,7 @@ cluster.open-cluster-management.io/clusterset={{.metadata.name}}
     for _ in $(seq 1 60); do
         # A transient API error must not abort the script under set -e; treat it
         # as an empty read and let the loop try again.
-        profiles=$(kubectl -n "${namespace}" get clusterprofiles \
+        profiles=$(hub_kubectl -n "${namespace}" get clusterprofiles \
             -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null | sort) || profiles=""
         missing=$(comm -23 <(echo "${expected}") <(echo "${profiles}"))
         [ -z "${missing}" ] && break
@@ -116,79 +129,56 @@ fi
 
 echo "Clusters: ${clusters[*]}"
 
-# --force-update repoints an existing "ocm" entry with another URL; a stale index
-# can fail to resolve the pinned addon chart versions below.
-helm repo add --force-update ocm https://open-cluster-management.io/helm-charts >/dev/null
-helm repo update ocm >/dev/null
-
 echo "Installing the cluster-proxy addon (${cluster_proxy_version})"
-helm upgrade --install cluster-proxy ocm/cluster-proxy --version "${cluster_proxy_version}" \
+helm upgrade --install cluster-proxy cluster-proxy \
+    --repo https://open-cluster-management.io/helm-charts --version "$cluster_proxy_version" \
     -n open-cluster-management-addon --create-namespace \
-    --set userServer.enabled=true \
-    --set enableServiceProxy=true \
-    --set featureGates.clusterProfile=true \
-    --kube-context "${hubctx}"
+    --set userServer.enabled=true --set enableServiceProxy=true \
+    --set enableImpersonation=true --set featureGates.clusterProfile=true \
+    --kube-context "$hubctx"
 
-echo "Installing the managed-serviceaccount addon (${msa_version})"
-helm upgrade --install managed-serviceaccount ocm/managed-serviceaccount --version "${msa_version}" \
-    -n open-cluster-management-addon --create-namespace \
-    --set featureGates.clusterProfile=true \
-    --take-ownership \
-    --kube-context "${hubctx}"
-
-for cluster in "${clusters[@]}"; do
-    echo "Waiting for the addons on ${cluster}"
-    kubectl wait managedclusteraddon/cluster-proxy -n "${cluster}" --for=condition=Available --timeout=300s
-    kubectl wait managedclusteraddon/managed-serviceaccount -n "${cluster}" --for=condition=Available --timeout=300s
+# Generate the two bindings with kubectl so group names are encoded as YAML data.
+rbac=$(mktemp -d)
+trap 'rm -rf "$rbac"' EXIT
+cp manifests/spoke-rbac/rbac.yaml "$rbac/reader.yaml"
+for role in headlamp-cluster-reader view; do
+    binding="$role"
+    [ "$role" != view ] || binding=headlamp-view
+    hub_kubectl create clusterrolebinding "$binding" --clusterrole="$role" \
+        --group="$HEADLAMP_READER_GROUP" --dry-run=client -o yaml > "$rbac/$binding.yaml"
 done
 
 for cluster in "${clusters[@]}"; do
-    echo "Creating the ManagedServiceAccount and spoke RBAC for ${cluster}"
-    kubectl apply -f - <<EOF
-apiVersion: authentication.open-cluster-management.io/v1beta1
-kind: ManagedServiceAccount
-metadata:
-  name: ${msa_name}
-  namespace: ${cluster}
-  labels:
-    authentication.open-cluster-management.io/sync-to-clusterprofile: "true"
-spec:
-  rotation:
-    enabled: true
-    validity: 8640h0m0s
-EOF
-    clusteradm create work headlamp-rbac -f manifests/spoke-rbac --cluster "${cluster}" \
-        --context "${hubctx}" --overwrite
-done
+    echo "Waiting for the proxy endpoint of $cluster"
+    hub_kubectl -n "$cluster" wait --for=create managedclusteraddon/cluster-proxy --timeout=300s
+    hub_kubectl -n "$cluster" wait --for=condition=Available managedclusteraddon/cluster-proxy --timeout=300s
+    hub_kubectl -n "$namespace" wait --for=create "clusterprofile/$cluster" --timeout=300s
+    hub_kubectl -n "$namespace" wait "clusterprofile/$cluster" --timeout=300s \
+        --for='jsonpath={.status.accessProviders[?(@.name=="open-cluster-management")].cluster.server}'
 
-for cluster in "${clusters[@]}"; do
-    echo "Waiting for credentials to reach the ClusterProfile for ${cluster}"
-    server=""
-    for _ in $(seq 1 60); do
-        server=$(kubectl -n "${namespace}" get clusterprofile "${cluster}" \
-            -o jsonpath='{.status.accessProviders[?(@.name=="open-cluster-management")].cluster.server}' 2>/dev/null) || server=""
-        [ -n "${server}" ] && break
-        sleep 5
-    done
-    # Going on without an endpoint would install a Headlamp that lists the
-    # cluster in its chooser and then fails the moment it is selected.
-    if [ -z "${server}" ]; then
-        echo "No open-cluster-management access provider on clusterprofile/${cluster} after 300s." >&2
-        echo "Check the cluster-proxy and managed-serviceaccount addons for ${cluster}." >&2
-        exit 1
+    # A self-managed cluster shares its RBAC with the hub.
+    local_cluster=$(hub_kubectl get managedcluster "$cluster" -o jsonpath='{.metadata.labels.local-cluster}')
+    if [[ "$local_cluster" == [Tt][Rr][Uu][Ee] ]]; then
+        continue
     fi
-    echo "  ${server}"
+    clusteradm create work headlamp-rbac -f "$rbac" --cluster "$cluster" \
+        --context "$hubctx" --overwrite
+    hub_kubectl -n "$cluster" wait --for=condition=Applied manifestwork/headlamp-rbac --timeout=180s
 done
 
-echo "Installing Headlamp (${headlamp_version})"
-helm repo add --force-update headlamp https://kubernetes-sigs.github.io/headlamp/ >/dev/null
-helm repo update headlamp >/dev/null
-helm upgrade --install headlamp headlamp/headlamp --version "${headlamp_version}" \
-    -n "${namespace}" -f headlamp-values.yaml \
-    --kube-context "${hubctx}"
-kubectl -n "${namespace}" rollout status deployment/headlamp --timeout=300s
+echo "Installing Headlamp ($headlamp_version)"
+values=(-f headlamp-values.yaml)
+if [ -n "${HEADLAMP_OCM_PLUGIN_IMAGE:-}" ]; then
+    values+=(-f plugin-values.yaml --set-string "initContainers[0].image=$HEADLAMP_OCM_PLUGIN_IMAGE")
+fi
+if [ -n "${HEADLAMP_VALUES:-}" ]; then
+    values+=(-f "$HEADLAMP_VALUES")
+fi
+helm upgrade --install headlamp headlamp --repo https://kubernetes-sigs.github.io/headlamp/ \
+    --version "$headlamp_version" -n "$namespace" --reset-values "${values[@]}" \
+    --kube-context "$hubctx"
+hub_kubectl -n "$namespace" rollout status deployment/headlamp --timeout=300s
 
-echo "Done. Open the UI with:"
-echo "  kubectl -n ${namespace} port-forward deploy/headlamp 8080:4466"
-echo "  kubectl -n ${namespace} create token headlamp"
-echo "then browse to http://127.0.0.1:8080 and pick a cluster."
+echo "For an OIDC client registered at http://127.0.0.1:8080/oidc-callback, run:"
+echo "  kubectl --context $hubctx -n $namespace port-forward deploy/headlamp 8080:4466"
+echo "Open http://127.0.0.1:8080 and sign in with your OIDC account."
