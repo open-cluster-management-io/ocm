@@ -124,8 +124,10 @@ var _ = Describe("Cluster Auto Importer", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			By("Create CAPI cluster")
-			capiCluster := testingcommon.NewUnstructured(
-				"cluster.x-k8s.io/v1beta1", "Cluster", managedClusterName, managedClusterName)
+			// v1beta2 requires a non-empty spec.
+			capiCluster := testingcommon.NewUnstructuredWithContent(
+				"cluster.x-k8s.io/v1beta2", "Cluster", managedClusterName, managedClusterName,
+				map[string]interface{}{"spec": map[string]interface{}{"paused": false}})
 			_, err = dynamicClient.Resource(capi.ClusterAPIGVR).Namespace(managedClusterName).Create(
 				ctx, capiCluster, metav1.CreateOptions{})
 			Expect(err).NotTo(HaveOccurred())

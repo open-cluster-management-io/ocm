@@ -30,7 +30,7 @@ import (
 
 var ClusterAPIGVR = schema.GroupVersionResource{
 	Group:    "cluster.x-k8s.io",
-	Version:  "v1beta1",
+	Version:  "v1beta2",
 	Resource: "clusters",
 }
 
