@@ -2,16 +2,22 @@ package cmainstallprogression
 
 import (
 	"encoding/json"
+	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	clienttesting "k8s.io/client-go/testing"
 
 	"open-cluster-management.io/addon-framework/pkg/addonmanager/addontesting"
 	addonv1beta1 "open-cluster-management.io/api/addon/v1beta1"
 	fakeaddon "open-cluster-management.io/api/client/addon/clientset/versioned/fake"
 	addoninformers "open-cluster-management.io/api/client/addon/informers/externalversions"
+	"open-cluster-management.io/sdk-go/pkg/patcher"
 
 	testingcommon "open-cluster-management.io/ocm/pkg/common/testing"
 )
@@ -486,5 +492,137 @@ func TestReconcile(t *testing.T) {
 			}
 			c.validateAddonActions(t, fakeAddonClient.Actions())
 		})
+	}
+}
+
+// TestPatchStatusRetriesOn409Conflict verifies that the sync function retries PatchStatus
+// on a 409 Conflict error. Two consecutive conflicts are injected; the third attempt must
+// succeed and leave status.defaultConfigReferences populated.
+func TestPatchStatusRetriesOn409Conflict(t *testing.T) {
+	cma := addontesting.NewClusterManagementAddon("test", "testcrd", "testcr").WithDefaultConfigs(
+		addonv1beta1.AddOnConfig{
+			ConfigGroupResource: addonv1beta1.ConfigGroupResource{
+				Group:    "addon.open-cluster-management.io",
+				Resource: "addonhubconfigs",
+			},
+			ConfigReferent: addonv1beta1.ConfigReferent{
+				Name:      "test-config",
+				Namespace: "test-ns",
+			},
+		},
+	).Build()
+
+	fakeAddonClient := fakeaddon.NewSimpleClientset(cma)
+
+	// Count how many times the patch reactor fires a conflict.
+	var conflictsFired atomic.Int32
+
+	fakeAddonClient.PrependReactor("patch", "clustermanagementaddons",
+		func(action clienttesting.Action) (handled bool, ret runtime.Object, err error) {
+			if conflictsFired.Load() < 2 {
+				conflictsFired.Add(1)
+				return true, nil, errors.NewConflict(
+					schema.GroupResource{
+						Group:    "addon.open-cluster-management.io",
+						Resource: "clustermanagementaddons",
+					},
+					"test",
+					fmt.Errorf("simulated conflict"),
+				)
+			}
+			// Fall through to the default fake reactor on the 3rd attempt.
+			return false, nil, nil
+		},
+	)
+
+	addonInformers := addoninformers.NewSharedInformerFactory(fakeAddonClient, 10*time.Minute)
+	if err := addonInformers.Addon().V1beta1().ClusterManagementAddOns().Informer().GetStore().Add(cma); err != nil {
+		t.Fatal(err)
+	}
+
+	syncContext := testingcommon.NewFakeSyncContext(t, "test")
+
+	// Construct the controller directly so we can call sync() within this test package.
+	c := &cmaInstallProgressionController{
+		addonClient: fakeAddonClient,
+		patcher: patcher.NewPatcher[
+			*addonv1beta1.ClusterManagementAddOn,
+			addonv1beta1.ClusterManagementAddOnSpec,
+			addonv1beta1.ClusterManagementAddOnStatus](
+			fakeAddonClient.AddonV1beta1().ClusterManagementAddOns()),
+		clusterManagementAddonLister: addonInformers.Addon().V1beta1().ClusterManagementAddOns().Lister(),
+	}
+
+	err := c.sync(t.Context(), syncContext, "test")
+	if err != nil {
+		t.Fatalf("expected sync to succeed after retries, got error: %v", err)
+	}
+
+	if got := conflictsFired.Load(); got != 2 {
+		t.Errorf("expected 2 conflicts to be fired, got %d", got)
+	}
+
+	// Verify the final CMA status has defaultConfigReferences populated.
+	updatedCMA, err := fakeAddonClient.AddonV1beta1().ClusterManagementAddOns().Get(t.Context(), "test", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("failed to get CMA after sync: %v", err)
+	}
+	if len(updatedCMA.Status.DefaultConfigReferences) == 0 {
+		t.Errorf("expected status.defaultConfigReferences to be populated, got empty")
+	}
+}
+
+// TestPatchStatusReevaluatesStrategyOnRetry verifies that after a 409 the install strategy is
+// re-read from the fresh object: the lister still says Manual, the API server says Placements.
+func TestPatchStatusReevaluatesStrategyOnRetry(t *testing.T) {
+	// A default config gives the first (Manual) attempt a status diff, so it reaches the API and conflicts.
+	defaultConfig := addonv1beta1.AddOnConfig{
+		ConfigGroupResource: addonv1beta1.ConfigGroupResource{Group: "addon.open-cluster-management.io", Resource: "addonhubconfigs"},
+		ConfigReferent:      addonv1beta1.ConfigReferent{Name: "test-config", Namespace: "test-ns"},
+	}
+	stale := addontesting.NewClusterManagementAddon("test", "testcrd", "testcr").WithDefaultConfigs(defaultConfig).Build()
+	current := addontesting.NewClusterManagementAddon("test", "testcrd", "testcr").WithDefaultConfigs(defaultConfig).
+		WithPlacementStrategy(addonv1beta1.PlacementStrategy{
+			PlacementRef: addonv1beta1.PlacementRef{Name: "placement1", Namespace: "test"},
+		}).Build()
+
+	fakeAddonClient := fakeaddon.NewSimpleClientset(current)
+	var conflictsFired atomic.Int32
+	fakeAddonClient.PrependReactor("patch", "clustermanagementaddons",
+		func(action clienttesting.Action) (bool, runtime.Object, error) {
+			if conflictsFired.Add(1) == 1 {
+				return true, nil, errors.NewConflict(
+					schema.GroupResource{Group: "addon.open-cluster-management.io", Resource: "clustermanagementaddons"},
+					"test", fmt.Errorf("simulated conflict"))
+			}
+			return false, nil, nil
+		})
+
+	addonInformers := addoninformers.NewSharedInformerFactory(fakeAddonClient, 10*time.Minute)
+	if err := addonInformers.Addon().V1beta1().ClusterManagementAddOns().Informer().GetStore().Add(stale); err != nil {
+		t.Fatal(err)
+	}
+
+	c := &cmaInstallProgressionController{
+		addonClient: fakeAddonClient,
+		patcher: patcher.NewPatcher[
+			*addonv1beta1.ClusterManagementAddOn,
+			addonv1beta1.ClusterManagementAddOnSpec,
+			addonv1beta1.ClusterManagementAddOnStatus](
+			fakeAddonClient.AddonV1beta1().ClusterManagementAddOns()),
+		clusterManagementAddonLister: addonInformers.Addon().V1beta1().ClusterManagementAddOns().Lister(),
+	}
+
+	if err := c.sync(t.Context(), testingcommon.NewFakeSyncContext(t, "test"), "test"); err != nil {
+		t.Fatalf("expected sync to succeed after retry, got error: %v", err)
+	}
+
+	got, err := fakeAddonClient.AddonV1beta1().ClusterManagementAddOns().Get(t.Context(), "test", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Status.InstallProgressions) != 1 {
+		t.Errorf("expected 1 install progression from the fresh Placements strategy, got %d",
+			len(got.Status.InstallProgressions))
 	}
 }
