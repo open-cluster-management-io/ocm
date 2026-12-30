@@ -57,7 +57,7 @@ func (m *appliedManifestWorkReconciler) reconcile(
 			metas = append(metas, result.resourceMeta)
 		}
 		if validateExpectedOwners(manifestWork.Spec, metas) != nil {
-			// Nothing of this Work was applied. Keep tracking everything, including what the spec no longer has.
+			// This sync applied nothing. Keep tracking everything, including what the spec no longer has.
 			return manifestWork, appliedManifestWork, results, nil
 		}
 	}

@@ -31,23 +31,20 @@ func validateExpectedOwners(spec workapiv1.ManifestWorkSpec, metas []workapiv1.M
 	if err := helper.ValidateExpectedOwners(spec.ManifestConfigs); err != nil {
 		return err
 	}
-	return helper.ValidateExpectedOwnerTargets(spec.ManifestConfigs, spec.Workload.Manifests, metas)
+	return helper.ValidateExpectedOwnerTargets(spec, metas)
 }
 
-// ownerChanged reports whether the status controller read a new owner that the last apply didn't see: a resource was
-// taken over, a conflict was resolved, or a completion was taken back.
+// ownerChanged reports whether the status controller found a change that needs an apply: a resource was taken over, the
+// object of another owner was restored, deleted or can't be read anymore, or a completion was taken back. It must not
+// use a condition that the apply writes too: with a stale watch both controllers would then trigger each other forever.
 func ownerChanged(oldWork, newWork *workapiv1.ManifestWork) bool {
 	if meta.IsStatusConditionTrue(oldWork.Status.Conditions, workapiv1.WorkComplete) &&
 		!meta.IsStatusConditionTrue(newWork.Status.Conditions, workapiv1.WorkComplete) {
 		return true
 	}
 	return slices.ContainsFunc(newWork.Status.ResourceStatus.Manifests, func(manifest workapiv1.ManifestCondition) bool {
-		unverified := conditions.IsStatusUnverified(manifest)
-		if unverified == conditions.HasOwnerConflict(manifest) {
-			return false
-		}
 		old := helper.FindManifestCondition(manifest.ResourceMeta, oldWork.Status.ResourceStatus.Manifests)
-		return old != nil && conditions.IsStatusUnverified(*old) != unverified
+		return old != nil && conditions.IsAvailableUnverified(*old) != conditions.IsAvailableUnverified(manifest)
 	})
 }
 

@@ -77,35 +77,41 @@ func ValidateExpectedOwners(configs []workapiv1.ManifestConfigOption) error {
 	return nil
 }
 
-// ValidateExpectedOwnerTargets rejects a Work whose expectedOwner matches no manifest while a manifest that carries
-// its owner annotation is not checked: with a wrong namespace or name in the resourceIdentifier that manifest would
-// overwrite the resource of another owner. A config without such a manifest is ignored, because a builder that splits
-// manifests over several Works can copy all configs to each of them. The metas are those of the manifests.
-func ValidateExpectedOwnerTargets(configs []workapiv1.ManifestConfigOption, manifests []workapiv1.Manifest,
-	metas []workapiv1.ManifestResourceMeta) error {
+// ValidateExpectedOwnerTargets rejects a Work with an expectedOwner that misses its manifest because the group or the
+// namespace of the resourceIdentifier is wrong: the manifest would then overwrite the resource of another owner. It
+// is recognized by its resource, name and owner annotation. Other configs without a manifest are ignored, because a
+// builder that splits manifests over several Works can copy all configs to each of them. So a mistake in the resource
+// or the name is not found. The metas give the resource names of the manifests, and may be from an earlier spec.
+func ValidateExpectedOwnerTargets(spec workapiv1.ManifestWorkSpec, metas []workapiv1.ManifestResourceMeta) error {
+	configs := spec.ManifestConfigs
 	for i := range configs {
 		owner, id := configs[i].ExpectedOwner, configs[i].ResourceIdentifier
-		if owner == nil || slices.ContainsFunc(metas, func(m workapiv1.ManifestResourceMeta) bool {
-			// A kind that the cluster doesn't have yet has no resource name. It isn't applied before it has one.
-			return IdentifierOf(m) == id || (m.Resource == "" && m.Group == id.Group && m.Name == id.Name)
-		}) {
+		if owner == nil || slices.ContainsFunc(metas, func(m workapiv1.ManifestResourceMeta) bool { return IdentifierOf(m) == id }) {
 			continue
 		}
 		for _, m := range metas {
-			if m.Resource == "" || int(m.Ordinal) >= len(manifests) || FindExpectedOwner(m, configs) != nil {
-				continue
-			}
-			manifest := &unstructured.Unstructured{}
-			if err := manifest.UnmarshalJSON(manifests[m.Ordinal].Raw); err != nil {
-				continue // It can't be applied.
-			}
-			if manifest.GetAnnotations()[owner.AnnotationKey] == owner.Value {
-				return fmt.Errorf("invalid manifestConfigs: the expectedOwner for %s matches no manifest, and the manifest for %s "+
-					"has its owner annotation but no expectedOwner", formatIdentifier(id), formatIdentifier(IdentifierOf(m)))
+			if m.Resource == id.Resource && m.Name == id.Name && FindExpectedOwner(m, configs) == nil &&
+				hasAnnotatedManifest(spec.Workload.Manifests, m, *owner) {
+				return fmt.Errorf("invalid manifestConfigs: the expectedOwner for %s matches no manifest, but the manifest for %s "+
+					"has its owner annotation", formatIdentifier(id), formatIdentifier(IdentifierOf(m)))
 			}
 		}
 	}
 	return nil
+}
+
+// hasAnnotatedManifest reports whether the manifests have the resource of the meta, with the annotation of the owner.
+func hasAnnotatedManifest(manifests []workapiv1.Manifest, m workapiv1.ManifestResourceMeta, owner workapiv1.ExpectedOwner) bool {
+	return slices.ContainsFunc(manifests, func(manifest workapiv1.Manifest) bool {
+		obj := &unstructured.Unstructured{}
+		if err := obj.UnmarshalJSON(manifest.Raw); err != nil {
+			return false // It can't be applied.
+		}
+		gvk := obj.GroupVersionKind()
+		return gvk.Group == m.Group && gvk.Kind == m.Kind && obj.GetName() == m.Name &&
+			// The meta of a cluster-scoped resource has no namespace, even if the manifest sets one.
+			(m.Namespace == "" || obj.GetNamespace() == m.Namespace) && obj.GetAnnotations()[owner.AnnotationKey] == owner.Value
+	})
 }
 
 // ExpectedOwnerEnabled reports whether the agent checks expected owners for a Work with these configs.

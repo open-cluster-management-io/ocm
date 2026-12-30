@@ -1455,17 +1455,19 @@ func TestExpectedOwnerAdoptsAfterFailedRecord(t *testing.T) {
 }
 
 // The status controller can see a changed owner before the next apply. The Work is applied right away then, but not
-// again for what the last apply already reported.
+// for what only the apply changed.
 func TestExpectedOwnerRequeuesAfterOwnerChange(t *testing.T) {
 	manifest := func(reason string, unverified bool) workapiv1.ManifestCondition {
 		m := completedManifest(0, "n1")
 		meta.SetStatusCondition(&m.Conditions, metav1.Condition{Type: workapiv1.ManifestApplied, Status: metav1.ConditionFalse, Reason: reason})
 		if unverified {
-			conditions.ClearUnverifiedStatus(&m)
+			meta.SetStatusCondition(&m.Conditions, conditions.UnverifiedAvailable())
 		}
 		return m
 	}
 	applied, conflict := workapiv1.AppliedManifestComplete, workapiv1.AppliedManifestHostingResourceConflict
+	clearedByApply := manifest(conflict, false)
+	conditions.ClearUnverifiedStatus(&clearedByApply)
 	cases := []struct {
 		name         string
 		old, current workapiv1.ManifestCondition
@@ -1473,9 +1475,12 @@ func TestExpectedOwnerRequeuesAfterOwnerChange(t *testing.T) {
 	}{
 		{name: "taken over", old: manifest(applied, false), current: manifest(applied, true), wantSync: true},
 		{name: "still taken over", old: manifest(applied, true), current: manifest(applied, true)},
-		{name: "conflict reported", old: manifest(applied, true), current: manifest(conflict, true)},
-		{name: "conflict found by the apply", old: manifest(applied, false), current: manifest(conflict, true)},
-		{name: "owner restored", old: manifest(conflict, true), current: manifest(conflict, false), wantSync: true},
+		{name: "conflict reported by the apply", old: manifest(applied, true), current: manifest(conflict, true)},
+		{name: "conflict found by the apply", old: manifest(applied, false), current: clearedByApply},
+		{name: "conflict that a stale watch doesn't show", old: clearedByApply, current: manifest(conflict, false)},
+		{name: "owner restored or object deleted", old: manifest(conflict, true), current: manifest(conflict, false), wantSync: true},
+		{name: "owner restored after another error", old: manifest(workapiv1.AppliedManifestFailed, true),
+			current: manifest(workapiv1.AppliedManifestFailed, false), wantSync: true},
 		{name: "applied after the owner was restored", old: manifest(conflict, false), current: manifest(applied, false)},
 	}
 	for _, c := range cases {

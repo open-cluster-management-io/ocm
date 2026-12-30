@@ -312,7 +312,7 @@ func onUpdateFunc(queue workqueue.TypedRateLimitingInterface[string]) func(oldOb
 			return
 		}
 		// Apply the work when the status controller finds a changed owner, so a conflict is reported or resolved
-		// without waiting for the next resync.
+		// without waiting for the next resync or the backoff of the failed apply.
 		if helper.ExpectedOwnerEnabled(newWork.Spec.ManifestConfigs) && ownerChanged(oldWork, newWork) {
 			queue.Add(newWork.GetName())
 		}

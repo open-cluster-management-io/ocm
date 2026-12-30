@@ -1,9 +1,11 @@
 package statuscontroller
 
 import (
+	"fmt"
 	"slices"
 
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	workapiv1 "open-cluster-management.io/api/work/v1"
@@ -29,30 +31,26 @@ func newOwnerChecker(manifestWork *workapiv1.ManifestWork) *ownerChecker {
 	invalid := enabled && (helper.ValidateExpectedOwners(configs) != nil || targetsRejected(manifestWork))
 	checker := &ownerChecker{enabled: enabled, configs: configs, invalid: invalid, failed: invalid}
 	if enabled && !invalid {
-		// A conflict stays until the apply controller resolves it, even if the live object is gone or can't be read.
-		checker.failed = slices.ContainsFunc(manifestWork.Status.ResourceStatus.Manifests, checker.hasConflict)
+		// A manifest that isn't applied counts as failed even if the live object is gone or can't be read.
+		checker.failed = slices.ContainsFunc(manifestWork.Status.ResourceStatus.Manifests, checker.notApplied)
 	}
 	return checker
 }
 
-// targetsRejected reports whether the apply controller rejected the work because an expectedOwner misses its manifest.
-// Until this generation was applied, the manifests in the status don't belong to the configs in the spec.
+// targetsRejected reports whether an expectedOwner misses its manifest. The apply controller rejects the work then.
 func targetsRejected(manifestWork *workapiv1.ManifestWork) bool {
-	applied := meta.FindStatusCondition(manifestWork.Status.Conditions, workapiv1.WorkApplied)
-	if applied == nil || applied.ObservedGeneration != manifestWork.Generation {
-		return false
-	}
 	manifests := manifestWork.Status.ResourceStatus.Manifests
 	metas := make([]workapiv1.ManifestResourceMeta, 0, len(manifests))
 	for _, manifest := range manifests {
 		metas = append(metas, manifest.ResourceMeta)
 	}
-	return helper.ValidateExpectedOwnerTargets(manifestWork.Spec.ManifestConfigs, manifestWork.Spec.Workload.Manifests, metas) != nil
+	return helper.ValidateExpectedOwnerTargets(manifestWork.Spec, metas) != nil
 }
 
-// hasConflict reports whether the apply controller found another owner for the manifest and didn't apply it since.
-func (o *ownerChecker) hasConflict(manifest workapiv1.ManifestCondition) bool {
-	return o.enabled && conditions.HasOwnerConflict(manifest) && helper.FindExpectedOwner(manifest.ResourceMeta, o.configs) != nil
+// notApplied reports whether the manifest expects an owner and still has to be applied. Its live object may have been
+// changed by another owner, so it must not complete the manifest: a completed manifest is not applied again.
+func (o *ownerChecker) notApplied(manifest workapiv1.ManifestCondition) bool {
+	return o.enabled && !conditions.IsManifestApplied(manifest) && helper.FindExpectedOwner(manifest.ResourceMeta, o.configs) != nil
 }
 
 // checkUnread handles a manifest whose live object is gone or can't be read. If its last read found another owner, the
@@ -80,4 +78,22 @@ func (o *ownerChecker) verify(manifest workapiv1.ManifestCondition, live *unstru
 		return false
 	}
 	return true
+}
+
+// setConflict reports an owner that verify rejected as the apply controller does. The manifest then waits for the next
+// apply even if the owner is restored before that. A ReadOnly manifest is never applied, so it doesn't wait.
+func (o *ownerChecker) setConflict(manifest *workapiv1.ManifestCondition, live *unstructured.Unstructured,
+	option *workapiv1.ManifestConfigOption, generation int64) {
+	owner := helper.FindExpectedOwner(manifest.ResourceMeta, o.configs)
+	if o.invalid || owner == nil || conditions.HasOwnerConflict(*manifest) ||
+		(option != nil && option.UpdateStrategy != nil && option.UpdateStrategy.Type == workapiv1.UpdateStrategyTypeReadOnly) {
+		return
+	}
+	meta.SetStatusCondition(&manifest.Conditions, metav1.Condition{
+		Type:               workapiv1.ManifestApplied,
+		Status:             metav1.ConditionFalse,
+		Reason:             workapiv1.AppliedManifestHostingResourceConflict,
+		Message:            fmt.Sprintf("The owner changed: %v", apply.CheckExpectedOwner(live, *owner)),
+		ObservedGeneration: generation,
+	})
 }

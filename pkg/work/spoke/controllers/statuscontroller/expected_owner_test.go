@@ -153,15 +153,18 @@ func TestExpectedOwnerStatus(t *testing.T) {
 		owner   string
 		gateOff bool
 		want    bool
+		// wantConflict is false for what the apply controller doesn't check or rejects for another reason.
+		wantConflict bool
 	}{
 		{name: "expected owner", configs: []workapiv1.ManifestConfigOption{complete}, owner: "cluster-a/addon", want: true},
-		{name: "another owner", configs: []workapiv1.ManifestConfigOption{complete}, owner: "cluster-b/addon"},
-		{name: "no owner", configs: []workapiv1.ManifestConfigOption{complete}},
+		{name: "another owner", configs: []workapiv1.ManifestConfigOption{complete}, owner: "cluster-b/addon", wantConflict: true},
+		{name: "no owner", configs: []workapiv1.ManifestConfigOption{complete}, wantConflict: true},
 		{name: "another owner with the gate off", configs: []workapiv1.ManifestConfigOption{complete}, owner: "cluster-b/addon",
 			gateOff: true, want: true},
 		{name: "ReadOnly with the expected owner", configs: []workapiv1.ManifestConfigOption{readOnly}, owner: "cluster-a/addon", want: true},
 		{name: "ReadOnly with another owner", configs: []workapiv1.ManifestConfigOption{readOnly}, owner: "cluster-b/addon"},
 		{name: "invalid config of another resource", configs: invalid, owner: "cluster-a/addon"},
+		{name: "another owner and an invalid config", configs: append(invalid[1:], complete), owner: "cluster-b/addon"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -174,14 +177,15 @@ func TestExpectedOwnerStatus(t *testing.T) {
 			if got := meta.IsStatusConditionTrue(s.work.Status.Conditions, workapiv1.WorkComplete); got != c.want {
 				t.Errorf("Work conditions = %+v, want Complete %v", s.work.Status.Conditions, c.want)
 			}
-			if !meta.IsStatusConditionTrue(s.work.Status.ResourceStatus.Manifests[0].Conditions, workapiv1.ManifestApplied) {
-				t.Error("the Applied condition of the apply controller was removed")
+			if got := conditions.HasOwnerConflict(s.work.Status.ResourceStatus.Manifests[0]); got != c.wantConflict {
+				t.Errorf("manifest conditions = %+v, want the conflict: %v", s.work.Status.ResourceStatus.Manifests[0].Conditions, c.wantConflict)
 			}
 		})
 	}
 }
 
-// Results that were read before the owner changed are removed, and come back with the owner.
+// Results that were read before the owner changed are removed. They come back when the owner is restored and the manifest
+// is applied again: the other owner may have changed or replaced the object.
 func TestExpectedOwnerStatusFollowsTheOwner(t *testing.T) {
 	setExpectedOwnerGate(t, true)
 	expected := &workapiv1.ExpectedOwner{AnnotationKey: testOwnerKey, Value: "cluster-a/addon"}
@@ -192,7 +196,10 @@ func TestExpectedOwnerStatusFollowsTheOwner(t *testing.T) {
 	for _, c := range []struct {
 		owner string
 		want  bool
-	}{{expected.Value, true}, {"cluster-b/addon", false}, {expected.Value, true}} {
+	}{{expected.Value, true}, {"cluster-b/addon", false}, {expected.Value, false}, {expected.Value, true}} {
+		if c.want {
+			meta.SetStatusCondition(&s.work.Status.ResourceStatus.Manifests[0].Conditions, applied(metav1.ConditionTrue, workapiv1.AppliedManifestComplete))
+		}
 		if err := s.dynamicClient.Tracker().Update(testObjectGVR, ownedObject("n1", c.owner), "ns1"); err != nil {
 			t.Fatal(err)
 		}
@@ -383,33 +390,48 @@ func TestExpectedOwnerAvailable(t *testing.T) {
 	}
 }
 
-// The owner is restored, and the status is synced twice before the next apply. A rule must neither hide the conflict nor
-// complete the manifest: a completed manifest is not applied again.
+// The live object has the expected owner, but the last apply failed. A rule must neither hide that nor complete the
+// manifest: a completed manifest is not applied again. Without a conflict the feedback stays up to date.
 func TestExpectedOwnerRulesWaitForTheApply(t *testing.T) {
 	setExpectedOwnerGate(t, true)
 	expected := &workapiv1.ExpectedOwner{AnnotationKey: testOwnerKey, Value: "cluster-a/addon"}
-	s := newStatusSync(t, []workapiv1.ManifestConfigOption{statusConfig("n1", expected, workapiv1.ManifestApplied, workapiv1.ManifestComplete)},
-		[]workapiv1.ManifestCondition{newManifest("", "v1", "newobjects", "ns1", "n1",
-			applied(metav1.ConditionFalse, workapiv1.AppliedManifestHostingResourceConflict))},
-		[]metav1.Condition{applied(metav1.ConditionFalse, "AppliedManifestWorkFailed")}, ownedObject("n1", expected.Value))
-	for range 2 {
-		s.run(t)
-		manifest := s.work.Status.ResourceStatus.Manifests[0]
-		if !conditions.HasOwnerConflict(manifest) || meta.FindStatusCondition(manifest.Conditions, workapiv1.ManifestComplete) != nil {
-			t.Errorf("manifest conditions = %+v, want the conflict and no Complete", manifest.Conditions)
-		}
-		if len(manifest.StatusFeedbacks.Values) != 1 {
-			t.Error("the feedback of the restored object is missing")
-		}
-		if !meta.IsStatusConditionFalse(s.work.Status.Conditions, workapiv1.WorkApplied) ||
-			meta.FindStatusCondition(s.work.Status.Conditions, workapiv1.WorkComplete) != nil {
-			t.Errorf("Work conditions = %+v, want Applied False and no Complete", s.work.Status.Conditions)
+	for reason, wantValues := range map[string]int{workapiv1.AppliedManifestHostingResourceConflict: 0, workapiv1.AppliedManifestFailed: 1} {
+		s := newStatusSync(t, []workapiv1.ManifestConfigOption{statusConfig("n1", expected, workapiv1.ManifestApplied, workapiv1.ManifestComplete)},
+			[]workapiv1.ManifestCondition{newManifest("", "v1", "newobjects", "ns1", "n1", applied(metav1.ConditionFalse, reason))},
+			[]metav1.Condition{applied(metav1.ConditionFalse, "AppliedManifestWorkFailed")}, ownedObject("n1", expected.Value))
+		for range 2 {
+			s.run(t)
+			manifest := s.work.Status.ResourceStatus.Manifests[0]
+			if c := meta.FindStatusCondition(manifest.Conditions, workapiv1.ManifestApplied); c == nil || c.Reason != reason {
+				t.Errorf("Applied = %+v, want reason %s", c, reason)
+			}
+			if got := len(manifest.StatusFeedbacks.Values); got != wantValues {
+				t.Errorf("%s: %d feedback values, want %d", reason, got, wantValues)
+			}
+			if meta.FindStatusCondition(manifest.Conditions, workapiv1.ManifestComplete) != nil ||
+				meta.FindStatusCondition(s.work.Status.Conditions, workapiv1.WorkComplete) != nil ||
+				!meta.IsStatusConditionFalse(s.work.Status.Conditions, workapiv1.WorkApplied) {
+				t.Errorf("%s: status = %+v, want Applied False and no Complete", reason, s.work.Status)
+			}
 		}
 	}
 }
 
-// The apply controller rejects a Work whose expectedOwner misses its manifest, so its rules must not complete the Work.
-// Before this generation is applied, the manifests in the status still belong to the previous spec.
+// A rule can set the Applied condition to False after a successful apply. The rules must keep running then.
+func TestExpectedOwnerAppliedRuleKeepsRunning(t *testing.T) {
+	setExpectedOwnerGate(t, true)
+	expected := &workapiv1.ExpectedOwner{AnnotationKey: testOwnerKey, Value: "cluster-a/addon"}
+	s := newStatusSync(t, []workapiv1.ManifestConfigOption{statusConfig("n1", expected, workapiv1.ManifestApplied)},
+		[]workapiv1.ManifestCondition{newManifest("", "v1", "newobjects", "ns1", "n1", applied(metav1.ConditionFalse, workapiv1.ConditionRuleEvaluated))},
+		[]metav1.Condition{applied(metav1.ConditionFalse, "ConditionRulesAggregated")}, ownedObject("n1", expected.Value))
+	s.run(t)
+	if !meta.IsStatusConditionTrue(s.work.Status.Conditions, workapiv1.WorkApplied) {
+		t.Errorf("Work conditions = %+v, want Applied from the rule", s.work.Status.Conditions)
+	}
+}
+
+// The apply controller rejects a Work whose expectedOwner misses its manifest. No status is read from the live object
+// then, also before the rejection and for a complete Work: the object can belong to another owner.
 func TestExpectedOwnerMissesItsManifest(t *testing.T) {
 	setExpectedOwnerGate(t, true)
 	expected := &workapiv1.ExpectedOwner{AnnotationKey: testOwnerKey, Value: "cluster-a/addon"}
@@ -417,14 +439,27 @@ func TestExpectedOwnerMissesItsManifest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, observedGeneration := range []int64{1, 0} {
-		workApplied := applied(metav1.ConditionFalse, "AppliedManifestWorkFailed")
-		workApplied.ObservedGeneration = observedGeneration
-		s := newStatusSync(t, []workapiv1.ManifestConfigOption{statusConfig("n1", nil, workapiv1.ManifestComplete), statusConfig("n", expected)},
-			[]workapiv1.ManifestCondition{newManifest("", "v1", "newobjects", "ns1", "n1", applied(metav1.ConditionFalse, workapiv1.AppliedManifestFailed))},
-			[]metav1.Condition{workApplied}, ownedObject("n1", "cluster-b/addon"))
-		s.work.Spec.Workload.Manifests = []workapiv1.Manifest{{RawExtension: runtime.RawExtension{Raw: raw}}}
-		s.run(t)
-		s.assertStatus(t, 0, workapiv1.ManifestComplete, observedGeneration == 0)
+	misses := statusConfig("n1", expected)
+	misses.ResourceIdentifier.Namespace = ""
+	complete := metav1.Condition{Type: workapiv1.WorkComplete, Status: metav1.ConditionTrue, Reason: "ConditionRulesAggregated", ObservedGeneration: 1}
+	for name, workConditions := range map[string][]metav1.Condition{
+		"rejected":         {applied(metav1.ConditionFalse, "AppliedManifestWorkFailed")},
+		"not rejected yet": {applied(metav1.ConditionTrue, "AppliedManifestWorkComplete")},
+		"complete":         {applied(metav1.ConditionTrue, "AppliedManifestWorkComplete"), complete},
+	} {
+		t.Run(name, func(t *testing.T) {
+			manifest := newManifest("", "v1", "newobjects", "ns1", "n1", applied(metav1.ConditionTrue, workapiv1.AppliedManifestComplete))
+			manifest.ResourceMeta.Kind = "NewObject"
+			s := newStatusSync(t, []workapiv1.ManifestConfigOption{statusConfig("n1", nil, workapiv1.ManifestComplete), misses},
+				[]workapiv1.ManifestCondition{manifest}, workConditions, ownedObject("n1", "cluster-b/addon"))
+			s.work.Generation = 2
+			s.work.Spec.Workload.Manifests = []workapiv1.Manifest{{RawExtension: runtime.RawExtension{Raw: raw}}}
+			s.run(t)
+			s.assertStatus(t, 0, workapiv1.ManifestComplete, false)
+			if meta.IsStatusConditionTrue(s.work.Status.Conditions, workapiv1.WorkComplete) ||
+				!meta.IsStatusConditionPresentAndEqual(s.work.Status.Conditions, workapiv1.WorkAvailable, metav1.ConditionUnknown) {
+				t.Errorf("Work conditions = %+v, want Available Unknown and no Complete", s.work.Status.Conditions)
+			}
+		})
 	}
 }

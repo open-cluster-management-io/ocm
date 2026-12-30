@@ -151,6 +151,12 @@ func (c *AvailableStatusController) syncManifestWork(ctx context.Context, contro
 
 		if !verified {
 			conditions.ClearUnverifiedStatus(&manifestWork.Status.ResourceStatus.Manifests[index])
+			owners.setConflict(&manifestWork.Status.ResourceStatus.Manifests[index], obj, option, manifestWork.Generation)
+			continue
+		}
+		notApplied := owners.notApplied(manifest)
+		if notApplied && conditions.HasOwnerConflict(manifest) {
+			// Another owner was found. The watch can be behind, so report nothing until the manifest is applied.
 			continue
 		}
 
@@ -163,8 +169,7 @@ func (c *AvailableStatusController) syncManifestWork(ctx context.Context, contro
 		meta.SetStatusCondition(manifestConditions, statusFeedbackCondition)
 		manifestWork.Status.ResourceStatus.Manifests[index].StatusFeedbacks.Values = values
 
-		// A rule result could hide the conflict or complete the manifest before it is applied again.
-		if owners.hasConflict(manifest) {
+		if notApplied {
 			continue
 		}
 

@@ -47,7 +47,22 @@ func UnverifiedAvailable() metav1.Condition {
 	}
 }
 
-// HasOwnerConflict reports whether the last apply found another owner for the manifest.
+// IsAvailableUnverified reports whether the status controller found another owner when it last read the live object.
+// The apply controller never writes the Available condition, so this changes only when the live object that the status
+// controller reads changes.
+func IsAvailableUnverified(manifest workapiv1.ManifestCondition) bool {
+	available := meta.FindStatusCondition(manifest.Conditions, workapiv1.ManifestAvailable)
+	return available != nil && available.Reason == reasonExpectedOwnerNotVerified
+}
+
+// IsManifestApplied reports whether the last apply of the manifest succeeded. A condition rule may have replaced the
+// Applied condition since then.
+func IsManifestApplied(manifest workapiv1.ManifestCondition) bool {
+	applied := meta.FindStatusCondition(manifest.Conditions, workapiv1.ManifestApplied)
+	return applied != nil && (applied.Status == metav1.ConditionTrue || IsConditionGeneratedByConditionRule(*applied))
+}
+
+// HasOwnerConflict reports whether another owner was found for the manifest, and it was not applied since.
 func HasOwnerConflict(manifest workapiv1.ManifestCondition) bool {
 	applied := meta.FindStatusCondition(manifest.Conditions, workapiv1.ManifestApplied)
 	return applied != nil && applied.Reason == workapiv1.AppliedManifestHostingResourceConflict

@@ -1,6 +1,7 @@
 package helper
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -285,45 +286,53 @@ func TestValidateExpectedOwnerTargets(t *testing.T) {
 		return workapiv1.ManifestConfigOption{ExpectedOwner: owner,
 			ResourceIdentifier: workapiv1.ResourceIdentifier{Resource: resource, Namespace: namespace, Name: name}}
 	}
-	metaOf := func(ordinal int32, resource, name string) workapiv1.ManifestResourceMeta {
-		return workapiv1.ManifestResourceMeta{Ordinal: ordinal, Resource: resource, Namespace: "ns1", Name: name}
+	metaOf := func(group, resource, kind, namespace, name string) workapiv1.ManifestResourceMeta {
+		return workapiv1.ManifestResourceMeta{Group: group, Version: "v1", Kind: kind, Resource: resource, Namespace: namespace, Name: name}
 	}
-	manifest := func(raw string) workapiv1.Manifest {
-		return workapiv1.Manifest{RawExtension: runtime.RawExtension{Raw: []byte(raw)}}
+	manifest := func(apiVersion, kind, namespace, name, owner string) workapiv1.Manifest {
+		return workapiv1.Manifest{RawExtension: runtime.RawExtension{Raw: []byte(fmt.Sprintf(
+			`{"apiVersion":%q,"kind":%q,"metadata":{"namespace":%q,"name":%q,"annotations":{"example.com/owner":%q}}}`,
+			apiVersion, kind, namespace, name, owner))}}
 	}
-	owned := manifest(`{"apiVersion":"v1","kind":"ConfigMap","metadata":{"annotations":{"example.com/owner":"a"}}}`)
-	foreign := manifest(`{"apiVersion":"v1","kind":"ConfigMap","metadata":{"annotations":{"example.com/owner":"b"}}}`)
-	first, second := metaOf(0, "configmaps", "n1"), metaOf(1, "configmaps", "n2")
+	owned := manifest("v1", "ConfigMap", "ns1", "n1", "a")
+	first := metaOf("", "configmaps", "ConfigMap", "ns1", "n1")
 	matching := config("configmaps", "ns1", "n1")
 	cases := []struct {
 		name      string
-		configs   []workapiv1.ManifestConfigOption
+		config    workapiv1.ManifestConfigOption
 		manifests []workapiv1.Manifest
 		metas     []workapiv1.ManifestResourceMeta
 		wantErr   bool
 	}{
-		{name: "matches", configs: []workapiv1.ManifestConfigOption{matching}, manifests: []workapiv1.Manifest{owned}, metas: []workapiv1.ManifestResourceMeta{first}},
-		{name: "namespace is missing", configs: []workapiv1.ManifestConfigOption{config("configmaps", "", "n1")},
+		{name: "matches", config: matching, manifests: []workapiv1.Manifest{owned}, metas: []workapiv1.ManifestResourceMeta{first}},
+		{name: "namespace is missing", config: config("configmaps", "", "n1"),
 			manifests: []workapiv1.Manifest{owned}, metas: []workapiv1.ManifestResourceMeta{first}, wantErr: true},
-		{name: "wrong name", configs: []workapiv1.ManifestConfigOption{config("configmaps", "ns1", "n")},
-			manifests: []workapiv1.Manifest{owned}, metas: []workapiv1.ManifestResourceMeta{first}, wantErr: true},
-		{name: "wrong name of the second manifest", configs: []workapiv1.ManifestConfigOption{matching, config("configmaps", "ns1", "n")},
-			manifests: []workapiv1.Manifest{owned, owned}, metas: []workapiv1.ManifestResourceMeta{second, first}, wantErr: true},
-		{name: "config of another Work, the manifests here are checked",
-			configs:   []workapiv1.ManifestConfigOption{matching, config("configmaps", "ns1", "elsewhere")},
+		{name: "namespace is wrong, second manifest", config: config("configmaps", "ns2", "n1"),
+			manifests: []workapiv1.Manifest{manifest("v1", "Secret", "ns1", "n1", "a"), owned},
+			metas:     []workapiv1.ManifestResourceMeta{metaOf("", "secrets", "Secret", "ns1", "n1"), first}, wantErr: true},
+		{name: "group is missing", config: config("deployments", "ns1", "n1"),
+			manifests: []workapiv1.Manifest{manifest("apps/v1", "Deployment", "ns1", "n1", "a")},
+			metas:     []workapiv1.ManifestResourceMeta{metaOf("apps", "deployments", "Deployment", "ns1", "n1")}, wantErr: true},
+		{name: "namespace of a cluster-scoped resource", config: config("clusterroles", "ns1", "n1"),
+			manifests: []workapiv1.Manifest{manifest("v1", "ClusterRole", "ns1", "n1", "a")},
+			metas:     []workapiv1.ManifestResourceMeta{metaOf("", "clusterroles", "ClusterRole", "", "n1")}, wantErr: true},
+		{name: "namespace is missing, and a kind doesn't exist yet", config: config("configmaps", "", "n1"),
+			manifests: []workapiv1.Manifest{manifest("v1", "Custom", "ns1", "n1", "a"), owned},
+			metas:     []workapiv1.ManifestResourceMeta{metaOf("", "", "Custom", "ns1", "n1"), first}, wantErr: true},
+		{name: "config of another Work, and an annotated manifest that needs no check", config: config("configmaps", "ns1", "elsewhere"),
 			manifests: []workapiv1.Manifest{owned}, metas: []workapiv1.ManifestResourceMeta{first}},
-		{name: "manifest with another owner value", configs: []workapiv1.ManifestConfigOption{config("configmaps", "", "n1")},
-			manifests: []workapiv1.Manifest{foreign}, metas: []workapiv1.ManifestResourceMeta{first}},
-		{name: "annotated manifest that needs no check", configs: []workapiv1.ManifestConfigOption{matching},
-			manifests: []workapiv1.Manifest{owned, owned}, metas: []workapiv1.ManifestResourceMeta{first, second}},
-		{name: "its kind doesn't exist yet", configs: []workapiv1.ManifestConfigOption{config("customs", "ns1", "n1")},
-			manifests: []workapiv1.Manifest{owned, owned}, metas: []workapiv1.ManifestResourceMeta{metaOf(0, "", "n1"), second}},
-		{name: "undecodable manifest and an ordinal out of range", configs: []workapiv1.ManifestConfigOption{config("configmaps", "", "n1")},
-			manifests: []workapiv1.Manifest{manifest("{")}, metas: []workapiv1.ManifestResourceMeta{first, second}},
+		{name: "manifest with another owner value", config: config("configmaps", "", "n1"),
+			manifests: []workapiv1.Manifest{manifest("v1", "ConfigMap", "ns1", "n1", "b")}, metas: []workapiv1.ManifestResourceMeta{first}},
+		{name: "meta of a manifest that the spec no longer has", config: config("configmaps", "ns2", "n1"),
+			manifests: []workapiv1.Manifest{manifest("v1", "ConfigMap", "ns2", "n1", "a")}, metas: []workapiv1.ManifestResourceMeta{first}},
+		{name: "undecodable manifest", config: config("configmaps", "", "n1"),
+			manifests: []workapiv1.Manifest{{RawExtension: runtime.RawExtension{Raw: []byte("{")}}}, metas: []workapiv1.ManifestResourceMeta{first}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if err := ValidateExpectedOwnerTargets(c.configs, c.manifests, c.metas); (err != nil) != c.wantErr {
+			spec := workapiv1.ManifestWorkSpec{ManifestConfigs: []workapiv1.ManifestConfigOption{c.config},
+				Workload: workapiv1.ManifestsTemplate{Manifests: c.manifests}}
+			if err := ValidateExpectedOwnerTargets(spec, c.metas); (err != nil) != c.wantErr {
 				t.Errorf("err = %v, want an error: %v", err, c.wantErr)
 			}
 		})
