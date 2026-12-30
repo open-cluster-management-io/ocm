@@ -181,8 +181,9 @@ func newController(t *testing.T, work *workapiv1.ManifestWork, appliedWork *work
 		controller: controller,
 		workClient: fakeWorkClient,
 		mwReconciler: &manifestworkReconciler{
-			restMapper: mapper,
-			validator:  basic.NewSARValidator(nil, spokeKubeClient),
+			restMapper:                mapper,
+			validator:                 basic.NewSARValidator(nil, spokeKubeClient),
+			appliedManifestWorkClient: fakeWorkClient.WorkV1().AppliedManifestWorks(),
 		},
 	}
 }

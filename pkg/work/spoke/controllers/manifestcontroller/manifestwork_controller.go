@@ -29,6 +29,7 @@ import (
 	"open-cluster-management.io/sdk-go/pkg/patcher"
 
 	commonhelper "open-cluster-management.io/ocm/pkg/common/helpers"
+	"open-cluster-management.io/ocm/pkg/work/helper"
 	"open-cluster-management.io/ocm/pkg/work/spoke/apply"
 	"open-cluster-management.io/ocm/pkg/work/spoke/auth"
 	"open-cluster-management.io/ocm/pkg/work/spoke/objectreader"
@@ -39,6 +40,9 @@ var (
 	// Used to requeue a ManifestWork after it has been successfully reconciled.
 	ResyncInterval = 4 * time.Minute
 )
+
+// terminatingRequeueInterval is how long to wait before checking again for an active AppliedManifestWork.
+const terminatingRequeueInterval = 5 * time.Second
 
 const controllerName = "ManifestWorkController"
 
@@ -97,10 +101,11 @@ func NewManifestWorkController(
 		hubClusterName:            hubClusterName,
 		reconcilers: []workReconcile{
 			&manifestworkReconciler{
-				restMapper:     restMapper,
-				appliers:       apply.NewAppliers(spokeDynamicClient, spokeKubeClient, spokeAPIExtensionClient),
-				validator:      validator,
-				hubClusterName: hubClusterName,
+				restMapper:                restMapper,
+				appliers:                  apply.NewAppliers(spokeDynamicClient, spokeKubeClient, spokeAPIExtensionClient),
+				validator:                 validator,
+				hubClusterName:            hubClusterName,
+				appliedManifestWorkClient: appliedManifestWorkClient,
 			},
 			&appliedManifestWorkReconciler{
 				spokeDynamicClient: spokeDynamicClient,
@@ -165,10 +170,17 @@ func (m *ManifestWorkController) sync(ctx context.Context, controllerContext fac
 		return nil
 	}
 
+	checksOwners := helper.ExpectedOwnerEnabled(manifestWork.Spec.ManifestConfigs)
 	// Apply appliedManifestWork
 	appliedManifestWork, err := m.applyAppliedManifestWork(ctx, manifestWork.Name, m.hubHash, m.agentID, manifestWork.Labels)
 	if err != nil {
 		return err
+	}
+	if checksOwners && !appliedManifestWork.DeletionTimestamp.IsZero() {
+		// Everything applied for a terminating AppliedManifestWork is garbage collected with it. Wait for a new one.
+		logger.V(2).Info("Waiting for the terminating appliedmanifestwork to be removed")
+		controllerContext.Queue().AddAfter(manifestWorkName, terminatingRequeueInterval)
+		return nil
 	}
 	newAppliedManifestWork := appliedManifestWork.DeepCopy()
 
@@ -188,17 +200,28 @@ func (m *ManifestWorkController) sync(ctx context.Context, controllerContext fac
 		}
 	}
 
-	// Update work status. On error, still patch the appliedmanifestwork status below: otherwise a resource
-	// created in this sync is not recorded, and it leaks if the next generation of the work drops it.
+	if checksOwners {
+		// Publish success only after the UIDs and owners behind it are saved. Otherwise a restart could adopt again.
+		_, err = m.appliedManifestWorkPatcher.PatchStatus(
+			ctx, newAppliedManifestWork, newAppliedManifestWork.Status, appliedManifestWork.Status)
+		if err != nil || errors.Is(utilerrors.NewAggregate(errs), errTrackingNotSaved) {
+			return utilerrors.NewAggregate(append(errs, err))
+		}
+	}
+
+	// Update work status. On error, still patch the appliedmanifestwork status below, unless it is saved already:
+	// otherwise a resource created in this sync is not recorded, and it leaks if the next generation of the work drops it.
 	_, err = m.manifestWorkPatcher.PatchStatus(ctx, manifestWork, manifestWork.Status, oldManifestWork.Status)
 	if err != nil {
 		errs = append(errs, err)
 	}
 
-	_, err = m.appliedManifestWorkPatcher.PatchStatus(
-		ctx, newAppliedManifestWork, newAppliedManifestWork.Status, appliedManifestWork.Status)
-	if err != nil {
-		errs = append(errs, err)
+	if !checksOwners {
+		_, err = m.appliedManifestWorkPatcher.PatchStatus(
+			ctx, newAppliedManifestWork, newAppliedManifestWork.Status, appliedManifestWork.Status)
+		if err != nil {
+			errs = append(errs, err)
+		}
 	}
 
 	if len(errs) > 0 {
@@ -211,9 +234,13 @@ func (m *ManifestWorkController) sync(ctx context.Context, controllerContext fac
 	return nil
 }
 
+func (m *ManifestWorkController) appliedManifestWorkName(workName string) string {
+	return fmt.Sprintf("%s-%s", m.hubHash, workName)
+}
+
 func (m *ManifestWorkController) applyAppliedManifestWork(ctx context.Context, workName,
 	hubHash, agentID string, labels map[string]string) (*workapiv1.AppliedManifestWork, error) {
-	appliedManifestWorkName := fmt.Sprintf("%s-%s", m.hubHash, workName)
+	appliedManifestWorkName := m.appliedManifestWorkName(workName)
 	requiredAppliedWork := &workapiv1.AppliedManifestWork{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:       appliedManifestWorkName,
@@ -281,6 +308,12 @@ func onUpdateFunc(queue workqueue.TypedRateLimitingInterface[string]) func(oldOb
 			// ensuring the updated work is reconciled immediately if meet failure rather than
 			// waiting for a long time rate-limited retry.
 			queue.Forget(newWork.GetName())
+			queue.Add(newWork.GetName())
+			return
+		}
+		// Apply the work when the status controller finds a changed owner, so a conflict is reported or resolved
+		// without waiting for the next resync or the backoff of the failed apply.
+		if helper.ExpectedOwnerEnabled(newWork.Spec.ManifestConfigs) && ownerChanged(oldWork, newWork) {
 			queue.Add(newWork.GetName())
 		}
 	}

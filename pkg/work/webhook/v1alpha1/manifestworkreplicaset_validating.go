@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
@@ -12,6 +13,7 @@ import (
 	workv1alpha1 "open-cluster-management.io/api/work/v1alpha1"
 
 	"open-cluster-management.io/ocm/pkg/features"
+	"open-cluster-management.io/ocm/pkg/work/helper"
 	"open-cluster-management.io/ocm/pkg/work/webhook/common"
 )
 
@@ -40,7 +42,7 @@ func (r *ManifestWorkReplicaSetWebhook) ValidateDelete(_ context.Context, _ *wor
 }
 
 func (r *ManifestWorkReplicaSetWebhook) validateRequest(
-	newmwrSet *workv1alpha1.ManifestWorkReplicaSet, _ *workv1alpha1.ManifestWorkReplicaSet,
+	newmwrSet *workv1alpha1.ManifestWorkReplicaSet, oldmwrSet *workv1alpha1.ManifestWorkReplicaSet,
 	ctx context.Context) error {
 	if err := checkFeatureEnabled(); err != nil {
 		return err
@@ -52,6 +54,14 @@ func (r *ManifestWorkReplicaSetWebhook) validateRequest(
 
 	if err := validatePlaceManifests(newmwrSet); err != nil {
 		return apierrors.NewBadRequest(err.Error())
+	}
+
+	// An unchanged spec can have been accepted by an older webhook. Rejecting it here would block metadata
+	// updates, such as the finalizer removal that a deletion waits for.
+	if oldmwrSet == nil || !apiequality.Semantic.DeepEqual(oldmwrSet.Spec, newmwrSet.Spec) {
+		if err := helper.ValidateExpectedOwners(newmwrSet.Spec.ManifestWorkTemplate.ManifestConfigs); err != nil {
+			return apierrors.NewBadRequest(err.Error())
+		}
 	}
 
 	_, err := admission.RequestFromContext(ctx)

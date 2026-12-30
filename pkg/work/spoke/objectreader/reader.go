@@ -12,7 +12,9 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/dynamic/dynamicinformer"
 	"k8s.io/client-go/tools/cache"
@@ -36,6 +38,9 @@ type ObjectReader interface {
 
 	// UnRegisterInformer unregister the informer from the ObjectReader
 	UnRegisterInformer(workName string, resourceMeta workapiv1.ManifestResourceMeta) error
+
+	// UnRegisterUnusedInformers unregisters the informers of a work for all resources that are not in watched
+	UnRegisterUnusedInformers(workName string, watched []workapiv1.ManifestResourceMeta) error
 }
 
 // ObjectReader reads spoke resources using informer-based caching or direct dynamic client calls.
@@ -164,12 +169,7 @@ func (o *objectReader) RegisterInformer(
 	}
 
 	key := informerKey{GroupVersionResource: gvr, namespace: resourceMeta.Namespace}
-	regKey := registrationKey{
-		GroupVersionResource: gvr,
-		namespace:            resourceMeta.Namespace,
-		name:                 resourceMeta.Name,
-		workName:             workName,
-	}
+	regKey := newRegistrationKey(workName, resourceMeta)
 	informer, found := o.informers[key]
 	if !found {
 		if len(o.informers) >= int(o.maxWatch) {
@@ -219,19 +219,50 @@ func (o *objectReader) UnRegisterInformer(workName string, resourceMeta workapiv
 	o.Lock()
 	defer o.Unlock()
 
-	gvr := schema.GroupVersionResource{
-		Group:    resourceMeta.Group,
-		Version:  resourceMeta.Version,
-		Resource: resourceMeta.Resource,
+	return o.unRegister(newRegistrationKey(workName, resourceMeta))
+}
+
+// UnRegisterUnusedInformers finds the registrations by work name. The caller doesn't need to know what a work
+// watched before, so it also works for a manifest or a work that is already gone.
+func (o *objectReader) UnRegisterUnusedInformers(workName string, watched []workapiv1.ManifestResourceMeta) error {
+	keep := sets.New[registrationKey]()
+	for _, resourceMeta := range watched {
+		keep.Insert(newRegistrationKey(workName, resourceMeta))
 	}
 
-	key := informerKey{GroupVersionResource: gvr, namespace: resourceMeta.Namespace}
-	regKey := registrationKey{
-		GroupVersionResource: gvr,
-		namespace:            resourceMeta.Namespace,
-		name:                 resourceMeta.Name,
-		workName:             workName,
+	o.Lock()
+	defer o.Unlock()
+
+	var errs []error
+	for _, informer := range o.informers {
+		for regKey := range informer.registrations {
+			if regKey.workName != workName || keep.Has(regKey) {
+				continue
+			}
+			if err := o.unRegister(regKey); err != nil {
+				errs = append(errs, err)
+			}
+		}
 	}
+	return utilerrors.NewAggregate(errs)
+}
+
+func newRegistrationKey(workName string, resourceMeta workapiv1.ManifestResourceMeta) registrationKey {
+	return registrationKey{
+		GroupVersionResource: schema.GroupVersionResource{
+			Group:    resourceMeta.Group,
+			Version:  resourceMeta.Version,
+			Resource: resourceMeta.Resource,
+		},
+		namespace: resourceMeta.Namespace,
+		name:      resourceMeta.Name,
+		workName:  workName,
+	}
+}
+
+// unRegister removes one registration, and stops the informer if it was the last one. The caller holds the lock.
+func (o *objectReader) unRegister(regKey registrationKey) error {
+	key := informerKey{GroupVersionResource: regKey.GroupVersionResource, namespace: regKey.namespace}
 	informer, found := o.informers[key]
 	if !found {
 		return nil

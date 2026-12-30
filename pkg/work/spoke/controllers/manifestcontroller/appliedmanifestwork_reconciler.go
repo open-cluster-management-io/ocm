@@ -3,6 +3,7 @@ package manifestcontroller
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -49,12 +50,34 @@ func (m *appliedManifestWorkReconciler) reconcile(
 		return manifestWork, appliedManifestWork, results, nil
 	}
 
+	checksOwners := helper.ExpectedOwnerEnabled(manifestWork.Spec.ManifestConfigs)
+	if checksOwners {
+		metas := make([]workapiv1.ManifestResourceMeta, 0, len(results))
+		for _, result := range results {
+			metas = append(metas, result.resourceMeta)
+		}
+		if validateExpectedOwners(manifestWork.Spec, metas) != nil {
+			// This sync applied nothing. Keep tracking everything, including what the spec no longer has.
+			return manifestWork, appliedManifestWork, results, nil
+		}
+	}
+
 	// get the latest applied resources from the manifests in resource status. We get this from status instead of
 	// spec because manifests in spec are only resource templates, while resource status records the real resources
 	// maintained by the manifest work.
 	var appliedResources []workapiv1.AppliedManifestResourceMeta
 	var errs []error
 	for _, result := range results {
+		if result.expectedOwner != nil {
+			// The applier already tracks what it verified. Keep that, and never look the resource up by name:
+			// the live object can belong to another owner.
+			resources := appliedManifestWork.Status.AppliedResources
+			if i := indexOfResource(resources, helper.IdentifierOf(result.resourceMeta)); i >= 0 {
+				appliedResources = append(appliedResources, resources[i])
+			}
+			continue
+		}
+
 		uid, err := m.getUIDFromResult(ctx, result)
 		switch {
 		case errors.IsNotFound(err):
@@ -80,14 +103,19 @@ func (m *appliedManifestWorkReconciler) reconcile(
 			UID:     string(uid),
 		})
 	}
+
+	// delete applied resources which are no longer maintained by manifest work
+	noLongerMaintainedResources := helper.FindUntrackedResources(appliedManifestWork.Status.AppliedResources, appliedResources)
+	if checksOwners {
+		// Track what was applied even if this pass fails below. Otherwise a resource that the next generation
+		// drops is never deleted. Everything tracked before stays until its deletion is confirmed.
+		appliedManifestWork.Status.AppliedResources = slices.Concat(appliedResources, noLongerMaintainedResources)
+	}
 	if len(errs) != 0 {
 		return manifestWork, appliedManifestWork, results, utilerrors.NewAggregate(errs)
 	}
 
 	owner := helper.NewAppliedManifestWorkOwner(appliedManifestWork)
-
-	// delete applied resources which are no longer maintained by manifest work
-	noLongerMaintainedResources := helper.FindUntrackedResources(appliedManifestWork.Status.AppliedResources, appliedResources)
 
 	reason := fmt.Sprintf("it is no longer maintained by manifestwork %s", manifestWork.Name)
 
