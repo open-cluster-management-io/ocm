@@ -101,6 +101,12 @@ affinity:
                 values:
                   - cluster-manager
 
+# enableImagePullSecrets controls whether the operator service account, the operator
+# deployment and the --image-pull-secret-name flag reference an image pull secret. Set to false when images are pulled without a pull secret (e.g. node or
+# workload identity to a private registry). When false, `images.imagePullSecrets` and
+# `images.imageCredentials` are ignored.
+enableImagePullSecrets: true
+
 # enableSyncLabels for clusterManager operator deployment.
 enableSyncLabels: false
 

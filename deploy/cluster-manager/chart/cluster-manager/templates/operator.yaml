@@ -29,7 +29,9 @@ spec:
       {{- end }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- if .Values.enableImagePullSecrets }}
       imagePullSecrets: {{- include "clusterManager.imagePullSecrets" . | nindent 8 }}
+      {{- end }}
       serviceAccountName: cluster-manager
       containers:
       - name: registration-operator
@@ -38,7 +40,9 @@ spec:
         args:
           - "/registration-operator"
           - "hub"
+          {{- if .Values.enableImagePullSecrets }}
           - --image-pull-secret-name={{ include "clusterManager.imagePullSecretName" . }}
+          {{- end }}
           {{- if .Values.enableSyncLabels }}
           - --enable-sync-labels
           {{- end }}
