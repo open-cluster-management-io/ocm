@@ -34,8 +34,12 @@ rules:
     - "addon-webhook-sa-kubeconfig"
     - "external-hub-kubeconfig"
     - "work-driver-config"
+    {{- /* The operator still syncs and cleans up this name when --image-pull-secret-name is
+         omitted (it falls back to the default), so keep the grant to avoid Forbidden errors. */}}
     {{- if .Values.enableImagePullSecrets }}
     - {{ include "clusterManager.imagePullSecretName" . | quote }}
+    {{- else }}
+    - "open-cluster-management-image-pull-credentials"
     {{- end }}
     - "grpc-server-serving-cert"
     - "placement-debug-serving-cert"
