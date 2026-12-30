@@ -78,8 +78,10 @@ func NewExpectedOwnerApply(client dynamic.Interface, expected workapiv1.Expected
 	return &ExpectedOwnerApply{client: client, expected: expected, record: record}
 }
 
-// CheckLive checks the owner of the live object without writing. An absent object has no owner to conflict with.
-func (a *ExpectedOwnerApply) CheckLive(ctx context.Context, gvr schema.GroupVersionResource, namespace, name string) error {
+// CheckLive checks the owner of the live object without writing to it, and tracks an object that this Work applied.
+// An absent object has no owner to conflict with.
+func (a *ExpectedOwnerApply) CheckLive(ctx context.Context, gvr schema.GroupVersionResource, namespace, name string,
+	owner metav1.OwnerReference) error {
 	live, err := a.client.Resource(gvr).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return nil
@@ -87,7 +89,17 @@ func (a *ExpectedOwnerApply) CheckLive(ctx context.Context, gvr schema.GroupVers
 	if err != nil {
 		return err
 	}
+	a.acquireApplied(live, owner)
 	return CheckExpectedOwner(live, a.expected)
+}
+
+// acquireApplied tracks a live object that an earlier attempt of this Work applied but could not record, for example
+// because the response of the create was lost. The owner annotation alone doesn't show who applied it.
+func (a *ExpectedOwnerApply) acquireApplied(live *unstructured.Unstructured, owner metav1.OwnerReference) {
+	uid, _ := a.record.Tracked()
+	if CheckExpectedOwner(live, a.expected) == nil && (uid == live.GetUID() || hasWorkReference(live, owner)) {
+		a.record.Acquire(live.GetUID())
+	}
 }
 
 func (a *ExpectedOwnerApply) Apply(ctx context.Context,
@@ -125,9 +137,9 @@ func (a *ExpectedOwnerApply) Apply(ctx context.Context,
 	}
 	resource := a.client.Resource(gvr).Namespace(required.GetNamespace())
 
-	// A create records its fields under operation Update. Use a manager unique to the owner,
-	// so only the fields from its own create move into SSA ownership afterwards.
-	createManager := "work-agent-create-" + helper.ExpectedOwnerHash(a.expected)
+	// A create records its fields under operation Update. Use a manager unique to the owner and the SSA manager, so
+	// they only move to the SSA manager they were created for. Works with other SSA managers can share the resource.
+	createManager := "work-agent-create-" + helper.ExpectedOwnerHash(a.expected, fieldManager)
 	live, err := resource.Get(ctx, required.GetName(), metav1.GetOptions{})
 	switch {
 	case apierrors.IsNotFound(err):
@@ -141,6 +153,12 @@ func (a *ExpectedOwnerApply) Apply(ctx context.Context,
 		}
 		created, err := resource.Create(ctx, obj, metav1.CreateOptions{FieldManager: createManager})
 		if err != nil {
+			if !isRejected(err) {
+				// The create can be stored although it failed. Look once, because this manifest may not be retried.
+				if live, getErr := resource.Get(ctx, obj.GetName(), metav1.GetOptions{}); getErr == nil {
+					a.acquireApplied(live, owner)
+				}
+			}
 			// Return a nil interface, not a nil *Unstructured: callers check the result against nil.
 			return nil, err
 		}
@@ -156,6 +174,8 @@ func (a *ExpectedOwnerApply) Apply(ctx context.Context,
 		return nil, err
 	}
 
+	// Before prepare, because that can fail on every attempt.
+	a.acquireApplied(live, owner)
 	prepared, err := a.prepare(ctx, gvr, resource, live, owner, createManager, fieldManager)
 	if err != nil {
 		return nil, err
@@ -236,8 +256,9 @@ func patchLive(ctx context.Context, resource dynamic.ResourceInterface, live, pa
 //
 // The adoption is saved first, so it is not repeated if a later save fails or the agent restarts. It is undone
 // only if the patch was definitely not stored. The accepted cost: if the agent stops between the save and the
-// patch, or the outcome stays unknown, the Namespace can be reported as a conflict until its owner annotation is
-// set, because the agent can't tell that apart from an adopted Namespace whose annotation was removed.
+// patch, the undo keeps failing, or the outcome stays unknown, the Namespace can be reported as a conflict until
+// its owner annotation is set, because the agent can't tell that apart from an adopted Namespace whose annotation
+// was removed.
 func (a *ExpectedOwnerApply) adopt(ctx context.Context, resource dynamic.ResourceInterface,
 	live *unstructured.Unstructured) (*unstructured.Unstructured, error) {
 	if err := a.record.SaveAdoption(ctx, live.GetUID()); err != nil {
@@ -248,7 +269,7 @@ func (a *ExpectedOwnerApply) adopt(ctx context.Context, resource dynamic.Resourc
 	adopted, err := patchLive(ctx, resource, live, patch)
 	if err == nil {
 		err = CheckExpectedOwner(adopted, a.expected)
-	} else if !isRejected(err) && !(isServerFailure(err) && isUnchanged(ctx, resource, live)) {
+	} else if !isRejected(err) && (!isServerFailure(err) || !isUnchanged(ctx, resource, live)) {
 		return nil, err
 	}
 	if err != nil {

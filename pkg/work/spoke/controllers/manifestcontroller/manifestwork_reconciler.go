@@ -153,22 +153,27 @@ func (m *manifestworkReconciler) reconcile(
 	var errs []error
 	// Apply resources on spoke cluster.
 	resourceResults := make([]applyResult, len(manifestWork.Spec.Workload.Manifests))
+	checksOwners := helper.ExpectedOwnerEnabled(manifestWork.Spec.ManifestConfigs)
 	var invalidOwners error
-	if helper.ExpectedOwnerEnabled(manifestWork.Spec.ManifestConfigs) {
-		invalidOwners = helper.ValidateExpectedOwners(manifestWork.Spec.ManifestConfigs)
-	}
 	// A line is emitted per resource apply attempt from inside this retry loop, not once after the
 	// loop settles, so the timestamp is when the hub change first reached this cluster — that is what
 	// the hub->spoke latency is calculated from. One line per manifestwork resource apply attempt,
 	// plus the work-level line at the end of a successful apply.
 	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
-		if invalidOwners != nil {
-			resourceResults = m.rejectManifests(manifestWork.Spec.Workload.Manifests, invalidOwners)
-			return nil
+		ordered := m.parseAndSortManifests(manifestWork.Spec.Workload.Manifests)
+		if checksOwners {
+			metas := make([]workapiv1.ManifestResourceMeta, 0, len(ordered))
+			for _, om := range ordered {
+				metas = append(metas, om.resourceMeta)
+			}
+			if invalidOwners = validateExpectedOwners(manifestWork.Spec, metas); invalidOwners != nil {
+				resourceResults = rejectManifests(ordered, invalidOwners)
+				return nil
+			}
 		}
 
 		resourceResults = m.applyManifests(
-			ctx, manifestWork.Spec.Workload.Manifests, manifestWork.Spec, manifestWork.Status, controllerContext.Recorder(), *owner, wm, logApply, emitRollup,
+			ctx, ordered, manifestWork.Spec, manifestWork.Status, controllerContext.Recorder(), *owner, wm, logApply, emitRollup,
 			appliedManifestWork, resourceResults)
 
 		for _, result := range resourceResults {
@@ -309,7 +314,7 @@ func kindOrder(obj *unstructured.Unstructured) int {
 
 func (m *manifestworkReconciler) applyManifests(
 	ctx context.Context,
-	manifests []workapiv1.Manifest,
+	ordered []orderedManifest,
 	workSpec workapiv1.ManifestWorkSpec,
 	workStatus workapiv1.ManifestWorkStatus,
 	recorder events.Recorder,
@@ -320,8 +325,6 @@ func (m *manifestworkReconciler) applyManifests(
 	appliedWork *workapiv1.AppliedManifestWork,
 	existingResults []applyResult) []applyResult {
 
-	ordered := m.parseAndSortManifests(manifests)
-
 	for _, om := range ordered {
 		needsApply := existingResults[om.specIndex].Result == nil || apierrors.IsConflict(existingResults[om.specIndex].Error)
 		if !needsApply {
@@ -329,9 +332,7 @@ func (m *manifestworkReconciler) applyManifests(
 		}
 		if om.err != nil {
 			existingResults[om.specIndex] = applyResult{Error: om.err, resourceMeta: om.resourceMeta}
-			if features.SpokeMutableFeatureGate.Enabled(ocmfeature.ManifestWorkApplyMetrics) {
-				workmetrics.ResourceApplyTotal.WithLabelValues(outcomeFailed).Inc()
-			}
+			recordFailedApply()
 		} else {
 			existingResults[om.specIndex] = m.applyOneManifest(ctx, om, workSpec, workStatus, recorder, owner, wm, logApply, firstApply, appliedWork)
 		}
@@ -347,9 +348,9 @@ func recordFailedApply() {
 }
 
 // rejectManifests fails every manifest of a Work without applying any of them.
-func (m *manifestworkReconciler) rejectManifests(manifests []workapiv1.Manifest, err error) []applyResult {
-	results := make([]applyResult, len(manifests))
-	for _, om := range m.parseAndSortManifests(manifests) {
+func rejectManifests(ordered []orderedManifest, err error) []applyResult {
+	results := make([]applyResult, len(ordered))
+	for _, om := range ordered {
 		results[om.specIndex] = applyResult{resourceMeta: om.resourceMeta, Error: err}
 		recordFailedApply()
 	}
@@ -416,7 +417,7 @@ func (m *manifestworkReconciler) applyOneManifest(
 		if meta.IsStatusConditionTrue(manifestCondition.Conditions, workapiv1.ManifestComplete) {
 			if ownerApplier != nil {
 				// The object can have a new owner since the manifest completed.
-				if err := ownerApplier.CheckLive(ctx, om.gvr, om.resourceMeta.Namespace, om.resourceMeta.Name); err != nil {
+				if err := ownerApplier.CheckLive(ctx, om.gvr, om.resourceMeta.Namespace, om.resourceMeta.Name, owner); err != nil {
 					result.Error = err
 					recordFailedApply()
 					return result
@@ -434,9 +435,7 @@ func (m *manifestworkReconciler) applyOneManifest(
 	err := m.validator.Validate(ctx, workSpec.Executor, om.gvr, om.resourceMeta.Namespace, om.resourceMeta.Name, ownedByTheWork, om.obj)
 	if err != nil {
 		result.Error = err
-		if features.SpokeMutableFeatureGate.Enabled(ocmfeature.ManifestWorkApplyMetrics) {
-			workmetrics.ResourceApplyTotal.WithLabelValues(outcomeFailed).Inc()
-		}
+		recordFailedApply()
 		return result
 	}
 

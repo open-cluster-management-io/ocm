@@ -193,6 +193,32 @@ var _ = Describe("ManifestWork expectedOwner", func() {
 		}, eventuallyTimeout, eventuallyInterval).Should(Succeed())
 	})
 
+	It("keeps the fields of another Work that created the resource with another field manager", func(ctx SpecContext) {
+		maps := spokeKubeClient.CoreV1().ConfigMaps(clusterName)
+		data := map[string]string{}
+		for i, key := range []string{"first", "second"} {
+			cm := util.NewConfigmap(clusterName, "shared", map[string]string{key: "yes"}, nil)
+			cm.Annotations = map[string]string{expectedOwnerKey: owner}
+			work := util.NewManifestWork(clusterName, fmt.Sprintf("%s-%d", workName, i), []workapiv1.Manifest{util.ToManifest(cm)})
+			strategy := ssaForce()
+			strategy.ServerSideApply.FieldManager = "work-agent-" + key
+			work.Spec.ManifestConfigs = []workapiv1.ManifestConfigOption{{
+				ResourceIdentifier: workapiv1.ResourceIdentifier{Resource: "configmaps", Namespace: clusterName, Name: cm.Name},
+				UpdateStrategy:     strategy,
+				ExpectedOwner:      expectedOwner(workapiv1.ExpectedOwnerAdoptionPolicyNone),
+			}}
+			_, err := works().Create(ctx, work, metav1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			util.AssertWorkCondition(clusterName, work.Name, hubWorkClient, workapiv1.WorkApplied, metav1.ConditionTrue,
+				[]metav1.ConditionStatus{metav1.ConditionTrue}, eventuallyTimeout, eventuallyInterval)
+
+			data[key] = "yes"
+			shared, err := maps.Get(ctx, cm.Name, metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(shared.Data).To(Equal(data))
+		}
+	})
+
 	It("adopts an unannotated Namespace only with AdoptIfUnannotated", func(ctx SpecContext) {
 		adoptName, keepName := workName+"-adopt", workName+"-keep"
 		namespaces := spokeKubeClient.CoreV1().Namespaces()

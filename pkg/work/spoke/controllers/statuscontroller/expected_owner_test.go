@@ -364,3 +364,67 @@ func (w *watchRecorder) UnRegisterUnusedInformers(_ string, watched []workapiv1.
 	maps.DeleteFunc(w.watched, func(name string, _ bool) bool { return !keep[name] })
 	return nil
 }
+
+// A resource of another owner doesn't make the Work available. The rollout of a ManifestWorkReplicaSet counts a Work
+// that is available and has no Progressing condition as done.
+func TestExpectedOwnerAvailable(t *testing.T) {
+	setExpectedOwnerGate(t, true)
+	expected := &workapiv1.ExpectedOwner{AnnotationKey: testOwnerKey, Value: "cluster-a/addon"}
+	for owner, want := range map[string]metav1.ConditionStatus{expected.Value: metav1.ConditionTrue, "cluster-b/addon": metav1.ConditionUnknown} {
+		s := newStatusSync(t, []workapiv1.ManifestConfigOption{statusConfig("n1", expected, workapiv1.WorkProgressing)},
+			[]workapiv1.ManifestCondition{newManifest("", "v1", "newobjects", "ns1", "n1", applied(metav1.ConditionTrue, workapiv1.AppliedManifestComplete))},
+			[]metav1.Condition{applied(metav1.ConditionTrue, "AppliedManifestWorkComplete")}, ownedObject("n1", owner))
+		s.run(t)
+		for _, c := range [][]metav1.Condition{s.work.Status.Conditions, s.work.Status.ResourceStatus.Manifests[0].Conditions} {
+			if !meta.IsStatusConditionPresentAndEqual(c, workapiv1.WorkAvailable, want) {
+				t.Errorf("owner %s: conditions = %+v, want Available %s", owner, c, want)
+			}
+		}
+	}
+}
+
+// The owner is restored, and the status is synced twice before the next apply. A rule must neither hide the conflict nor
+// complete the manifest: a completed manifest is not applied again.
+func TestExpectedOwnerRulesWaitForTheApply(t *testing.T) {
+	setExpectedOwnerGate(t, true)
+	expected := &workapiv1.ExpectedOwner{AnnotationKey: testOwnerKey, Value: "cluster-a/addon"}
+	s := newStatusSync(t, []workapiv1.ManifestConfigOption{statusConfig("n1", expected, workapiv1.ManifestApplied, workapiv1.ManifestComplete)},
+		[]workapiv1.ManifestCondition{newManifest("", "v1", "newobjects", "ns1", "n1",
+			applied(metav1.ConditionFalse, workapiv1.AppliedManifestHostingResourceConflict))},
+		[]metav1.Condition{applied(metav1.ConditionFalse, "AppliedManifestWorkFailed")}, ownedObject("n1", expected.Value))
+	for range 2 {
+		s.run(t)
+		manifest := s.work.Status.ResourceStatus.Manifests[0]
+		if !conditions.HasOwnerConflict(manifest) || meta.FindStatusCondition(manifest.Conditions, workapiv1.ManifestComplete) != nil {
+			t.Errorf("manifest conditions = %+v, want the conflict and no Complete", manifest.Conditions)
+		}
+		if len(manifest.StatusFeedbacks.Values) != 1 {
+			t.Error("the feedback of the restored object is missing")
+		}
+		if !meta.IsStatusConditionFalse(s.work.Status.Conditions, workapiv1.WorkApplied) ||
+			meta.FindStatusCondition(s.work.Status.Conditions, workapiv1.WorkComplete) != nil {
+			t.Errorf("Work conditions = %+v, want Applied False and no Complete", s.work.Status.Conditions)
+		}
+	}
+}
+
+// The apply controller rejects a Work whose expectedOwner misses its manifest, so its rules must not complete the Work.
+// Before this generation is applied, the manifests in the status still belong to the previous spec.
+func TestExpectedOwnerMissesItsManifest(t *testing.T) {
+	setExpectedOwnerGate(t, true)
+	expected := &workapiv1.ExpectedOwner{AnnotationKey: testOwnerKey, Value: "cluster-a/addon"}
+	raw, err := ownedObject("n1", expected.Value).MarshalJSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, observedGeneration := range []int64{1, 0} {
+		workApplied := applied(metav1.ConditionFalse, "AppliedManifestWorkFailed")
+		workApplied.ObservedGeneration = observedGeneration
+		s := newStatusSync(t, []workapiv1.ManifestConfigOption{statusConfig("n1", nil, workapiv1.ManifestComplete), statusConfig("n", expected)},
+			[]workapiv1.ManifestCondition{newManifest("", "v1", "newobjects", "ns1", "n1", applied(metav1.ConditionFalse, workapiv1.AppliedManifestFailed))},
+			[]metav1.Condition{workApplied}, ownedObject("n1", "cluster-b/addon"))
+		s.work.Spec.Workload.Manifests = []workapiv1.Manifest{{RawExtension: runtime.RawExtension{Raw: raw}}}
+		s.run(t)
+		s.assertStatus(t, 0, workapiv1.ManifestComplete, observedGeneration == 0)
+	}
+}

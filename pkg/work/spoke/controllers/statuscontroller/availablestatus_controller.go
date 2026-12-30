@@ -128,6 +128,10 @@ func (c *AvailableStatusController) syncManifestWork(ctx context.Context, contro
 	for index, manifest := range manifestWork.Status.ResourceStatus.Manifests {
 		obj, availableStatusCondition, err := c.objectReader.Get(ctx, manifest.ResourceMeta)
 		manifestConditions := &manifestWork.Status.ResourceStatus.Manifests[index].Conditions
+		verified := err != nil || owners.verify(manifest, obj)
+		if !verified {
+			availableStatusCondition = conditions.UnverifiedAvailable()
+		}
 		meta.SetStatusCondition(manifestConditions, availableStatusCondition)
 		if err != nil {
 			owners.checkUnread(manifest)
@@ -145,7 +149,7 @@ func (c *AvailableStatusController) syncManifestWork(ctx context.Context, contro
 			}
 		}
 
-		if !owners.verify(manifest, obj) {
+		if !verified {
 			conditions.ClearUnverifiedStatus(&manifestWork.Status.ResourceStatus.Manifests[index])
 			continue
 		}
@@ -158,6 +162,11 @@ func (c *AvailableStatusController) syncManifestWork(ctx context.Context, contro
 		}
 		meta.SetStatusCondition(manifestConditions, statusFeedbackCondition)
 		manifestWork.Status.ResourceStatus.Manifests[index].StatusFeedbacks.Values = values
+
+		// A rule result could hide the conflict or complete the manifest before it is applied again.
+		if owners.hasConflict(manifest) {
+			continue
+		}
 
 		// Update manifest conditions according to condition rules
 		c.evaluateConditionRules(ctx, manifestConditions, obj, option, manifestWork.Generation)

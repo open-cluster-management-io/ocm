@@ -30,8 +30,10 @@ import (
 
 	testingcommon "open-cluster-management.io/ocm/pkg/common/testing"
 	"open-cluster-management.io/ocm/pkg/features"
+	"open-cluster-management.io/ocm/pkg/work/helper"
 	"open-cluster-management.io/ocm/pkg/work/spoke/apply"
 	"open-cluster-management.io/ocm/pkg/work/spoke/auth/basic"
+	"open-cluster-management.io/ocm/pkg/work/spoke/conditions"
 	"open-cluster-management.io/ocm/pkg/work/spoke/spoketesting"
 )
 
@@ -979,8 +981,8 @@ func TestExpectedOwnerStaleInformer(t *testing.T) {
 	if err := s.sync(t, stale); err == nil {
 		t.Error("want the write conflict of the stale copy")
 	}
-	// A retry in the same sync would use the same stale copy.
-	testingcommon.AssertActions(t, s.workClient.Actions(), "patch")
+	// A retry in the same sync would use the same stale copy. The earlier adoption is not undone.
+	testingcommon.AssertActions(t, s.workClient.Actions(), "get")
 	s.assertNotPublished(t)
 	s.assertTracked(t, trackedNamespace("a", adoptingOwner()))
 	if s.adoptions != 1 {
@@ -1276,5 +1278,219 @@ func TestExpectedOwnerRecordNeedsUID(t *testing.T) {
 	record.Acquire("")
 	if len(applied.Status.AppliedResources) != 0 {
 		t.Errorf("applied resources = %+v, want none", applied.Status.AppliedResources)
+	}
+}
+
+// checkedWork declares NewObjects that expect the test owner.
+func checkedWork(names ...string) *workapiv1.ManifestWork {
+	objects := make([]*unstructured.Unstructured, 0, len(names))
+	configs := make([]workapiv1.ManifestConfigOption, 0, len(names))
+	for _, name := range names {
+		objects = append(objects, checkedObject(name, "", testExpectedOwner.Value))
+		config := newManifestConfigOption("", "newobjects", "ns1", name, forcedServerSideApply())
+		config.ExpectedOwner = testExpectedOwner
+		configs = append(configs, config)
+	}
+	work, _ := spoketesting.NewManifestWork(0, objects...)
+	work.Spec.ManifestConfigs = configs
+	return work
+}
+
+func checkedObject(name, uid, owner string, refs ...metav1.OwnerReference) *unstructured.Unstructured {
+	u := newObjectWithOwner(owner)
+	u.SetName(name)
+	u.SetUID(types.UID(uid))
+	u.SetOwnerReferences(refs)
+	return u
+}
+
+func trackedObject(name, uid string, owner *workapiv1.ExpectedOwner) workapiv1.AppliedManifestResourceMeta {
+	if owner != nil {
+		owner = owner.DeepCopy()
+		owner.AdoptionPolicy = workapiv1.ExpectedOwnerAdoptionPolicyNone
+	}
+	return workapiv1.AppliedManifestResourceMeta{Version: "v1", UID: uid, ExpectedOwner: owner,
+		ResourceIdentifier: workapiv1.ResourceIdentifier{Resource: "newobjects", Namespace: "ns1", Name: name}}
+}
+
+// loseCreateResponse stores the next created NewObject, but the agent gets an error.
+func (s *ownerSync) loseCreateResponse(t *testing.T, uid string) {
+	lost := false
+	s.dynamicClient.PrependReactor("create", "newobjects", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		if lost {
+			return false, nil, nil
+		}
+		lost = true
+		created := action.(clienttesting.CreateAction).GetObject().(*unstructured.Unstructured).DeepCopy()
+		created.SetUID(types.UID(uid))
+		if err := s.dynamicClient.Tracker().Create(action.GetResource(), created, created.GetNamespace()); err != nil {
+			t.Fatal(err)
+		}
+		return true, nil, errors.New("connection reset by peer")
+	})
+}
+
+// With a mistake in the resourceIdentifier the manifest would overwrite the resource of another owner.
+func TestExpectedOwnerMissesItsManifest(t *testing.T) {
+	work := checkedWork("n1")
+	work.Spec.ManifestConfigs[0].ResourceIdentifier.Namespace = ""
+	dropped := trackedObject("dropped", "dropped-uid", nil)
+	s := newOwnerSync(t, work, []workapiv1.AppliedManifestResourceMeta{dropped}, checkedObject("n1", "a", "cluster-b/addon"))
+	if err := s.sync(t, nil); err == nil {
+		t.Error("want the validation error")
+	}
+	testingcommon.AssertNoActions(t, s.dynamicClient.Actions())
+	s.assertPublished(t, metav1.ConditionFalse, workapiv1.AppliedManifestFailed)
+	s.assertTracked(t, dropped)
+}
+
+// A resource that was created is tracked although the response was lost, so it is deleted when the next generation
+// drops it before a retry.
+func TestExpectedOwnerTracksLostCreate(t *testing.T) {
+	s := newOwnerSync(t, checkedWork("n1", "n2"), nil, checkedObject("n2", "b", testExpectedOwner.Value))
+	s.loseCreateResponse(t, "a")
+	if err := s.sync(t, nil); err == nil {
+		t.Error("want the create error")
+	}
+	s.assertTracked(t, trackedObject("n1", "a", testExpectedOwner), trackedObject("n2", "b", testExpectedOwner))
+
+	next := checkedWork("n2")
+	s.update(t, func(work *workapiv1.ManifestWork) { work.Spec = next.Spec })
+	_ = s.sync(t, nil) // The deletion is confirmed by a later sync.
+	if _, err := s.dynamicClient.Tracker().Get(schema.GroupVersionResource{Version: "v1", Resource: "newobjects"}, "ns1", "n1"); err == nil {
+		t.Error("the created resource was not deleted")
+	}
+}
+
+// The save after a create failed, and now every write to the resource fails, starting with the one in prepare.
+func TestExpectedOwnerTracksCreateAfterFailedSave(t *testing.T) {
+	created := checkedObject("n1", "a", testExpectedOwner.Value, testWorkReference())
+	created.SetManagedFields([]metav1.ManagedFieldsEntry{{
+		Manager:   "work-agent-create-" + helper.ExpectedOwnerHash(*testExpectedOwner, workapiv1.DefaultFieldManager),
+		Operation: metav1.ManagedFieldsOperationUpdate, APIVersion: "v1", FieldsType: "FieldsV1",
+		FieldsV1: metav1.NewFieldsV1(`{"f:spec":{"f:key1":{}}}`)}})
+	s := newOwnerSync(t, checkedWork("n1"), nil, created)
+	s.dynamicClient.PrependReactor("patch", "newobjects", func(clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("denied by a webhook")
+	})
+	if err := s.sync(t, nil); err == nil {
+		t.Error("want the write error")
+	}
+	testingcommon.AssertActions(t, s.dynamicClient.Actions(), "get", "patch")
+	s.assertTracked(t, trackedObject("n1", "a", testExpectedOwner))
+}
+
+// A completed manifest is not applied again, so this check is the last chance to track its resource.
+func TestExpectedOwnerTracksCompletedManifest(t *testing.T) {
+	cases := []struct {
+		name    string
+		tracked []workapiv1.AppliedManifestResourceMeta
+		refs    []metav1.OwnerReference
+		want    []workapiv1.AppliedManifestResourceMeta
+	}{
+		{name: "completed before it was tracked", refs: []metav1.OwnerReference{testWorkReference()},
+			want: []workapiv1.AppliedManifestResourceMeta{trackedObject("n1", "a", testExpectedOwner)}},
+		{name: "tracked before it had an expectedOwner", tracked: []workapiv1.AppliedManifestResourceMeta{trackedObject("n1", "a", nil)},
+			want: []workapiv1.AppliedManifestResourceMeta{trackedObject("n1", "a", testExpectedOwner)}},
+		{name: "never applied by this Work"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			work := checkedWork("n1")
+			work.Status.ResourceStatus.Manifests = []workapiv1.ManifestCondition{completedManifest(0, "n1")}
+			s := newOwnerSync(t, work, c.tracked, checkedObject("n1", "a", testExpectedOwner.Value, c.refs...))
+			if err := s.sync(t, nil); err != nil {
+				t.Fatal(err)
+			}
+			s.assertPublished(t, metav1.ConditionTrue, workapiv1.AppliedManifestComplete)
+			s.assertTracked(t, c.want...)
+		})
+	}
+}
+
+// When no adoption was sent or stored, a failed write of its record must not block the adoption for good.
+func TestExpectedOwnerAdoptsAfterFailedRecord(t *testing.T) {
+	t.Run("response of the save is lost", func(t *testing.T) {
+		s := newOwnerSync(t, adoptingWork(), nil, testNamespace("a", ""))
+		lost := false
+		s.workClient.PrependReactor("patch", "appliedmanifestworks", func(action clienttesting.Action) (bool, runtime.Object, error) {
+			if lost {
+				return false, nil, nil
+			}
+			lost = true
+			stored := s.applied(t)
+			stored.ResourceVersion += "1"
+			stored.Status.AppliedResources = []workapiv1.AppliedManifestResourceMeta{trackedNamespace("a", adoptingOwner())}
+			if err := s.workClient.Tracker().Update(action.GetResource(), stored, ""); err != nil {
+				t.Fatal(err)
+			}
+			return true, nil, errors.New("connection reset by peer")
+		})
+		if err := s.sync(t, nil); err == nil {
+			t.Fatal("want the save error")
+		}
+		s.assertTracked(t)
+		if err := s.sync(t, nil); err != nil {
+			t.Fatal(err)
+		}
+		if s.adoptions != 1 {
+			t.Errorf("adoptions = %d, want 1", s.adoptions)
+		}
+	})
+	t.Run("undo fails once", func(t *testing.T) {
+		s := newOwnerSync(t, adoptingWork(), nil, testNamespace("a", ""))
+		s.patchErrs[types.MergePatchType] = []error{apierrors.NewTooManyRequests("busy", 0)}
+		s.failPatch("appliedmanifestworks", 2)
+		if err := s.sync(t, nil); err == nil {
+			t.Fatal("want the adoption error")
+		}
+		s.assertTracked(t)
+		if err := s.sync(t, nil); err != nil {
+			t.Fatal(err)
+		}
+		if s.adoptions != 1 {
+			t.Errorf("adoptions = %d, want 1", s.adoptions)
+		}
+	})
+}
+
+// The status controller can see a changed owner before the next apply. The Work is applied right away then, but not
+// again for what the last apply already reported.
+func TestExpectedOwnerRequeuesAfterOwnerChange(t *testing.T) {
+	manifest := func(reason string, unverified bool) workapiv1.ManifestCondition {
+		m := completedManifest(0, "n1")
+		meta.SetStatusCondition(&m.Conditions, metav1.Condition{Type: workapiv1.ManifestApplied, Status: metav1.ConditionFalse, Reason: reason})
+		if unverified {
+			conditions.ClearUnverifiedStatus(&m)
+		}
+		return m
+	}
+	applied, conflict := workapiv1.AppliedManifestComplete, workapiv1.AppliedManifestHostingResourceConflict
+	cases := []struct {
+		name         string
+		old, current workapiv1.ManifestCondition
+		wantSync     bool
+	}{
+		{name: "taken over", old: manifest(applied, false), current: manifest(applied, true), wantSync: true},
+		{name: "still taken over", old: manifest(applied, true), current: manifest(applied, true)},
+		{name: "conflict reported", old: manifest(applied, true), current: manifest(conflict, true)},
+		{name: "conflict found by the apply", old: manifest(applied, false), current: manifest(conflict, true)},
+		{name: "owner restored", old: manifest(conflict, true), current: manifest(conflict, false), wantSync: true},
+		{name: "applied after the owner was restored", old: manifest(conflict, false), current: manifest(applied, false)},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			setExpectedOwnerGate(t, true)
+			oldWork := checkedWork("n1")
+			oldWork.Finalizers = []string{workapiv1.ManifestWorkFinalizer}
+			newWork := oldWork.DeepCopy()
+			oldWork.Status.ResourceStatus.Manifests = []workapiv1.ManifestCondition{c.old}
+			newWork.Status.ResourceStatus.Manifests = []workapiv1.ManifestCondition{c.current}
+			queue := testingcommon.NewFakeSyncContext(t, oldWork.Name).Queue()
+			onUpdateFunc(queue)(oldWork, newWork)
+			if got := queue.Len() == 1; got != c.wantSync {
+				t.Errorf("queued = %v, want %v", got, c.wantSync)
+			}
+		})
 	}
 }

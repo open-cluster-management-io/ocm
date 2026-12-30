@@ -117,7 +117,7 @@ func TestExpectedOwnerApply(t *testing.T) {
 					t.Errorf("owner references = %v", refs)
 				}
 				want := "work-agent-create-" + helper.ExpectedOwnerHash(workapiv1.ExpectedOwner{
-					AnnotationKey: testOwnerKey, Value: expected})
+					AnnotationKey: testOwnerKey, Value: expected}, "work-agent-addon")
 				if create.CreateOptions.FieldManager != want {
 					t.Errorf("field manager = %q, want %q", create.CreateOptions.FieldManager, want)
 				}

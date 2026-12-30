@@ -8,6 +8,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/validation"
 
 	ocmfeature "open-cluster-management.io/api/feature"
@@ -76,6 +77,37 @@ func ValidateExpectedOwners(configs []workapiv1.ManifestConfigOption) error {
 	return nil
 }
 
+// ValidateExpectedOwnerTargets rejects a Work whose expectedOwner matches no manifest while a manifest that carries
+// its owner annotation is not checked: with a wrong namespace or name in the resourceIdentifier that manifest would
+// overwrite the resource of another owner. A config without such a manifest is ignored, because a builder that splits
+// manifests over several Works can copy all configs to each of them. The metas are those of the manifests.
+func ValidateExpectedOwnerTargets(configs []workapiv1.ManifestConfigOption, manifests []workapiv1.Manifest,
+	metas []workapiv1.ManifestResourceMeta) error {
+	for i := range configs {
+		owner, id := configs[i].ExpectedOwner, configs[i].ResourceIdentifier
+		if owner == nil || slices.ContainsFunc(metas, func(m workapiv1.ManifestResourceMeta) bool {
+			// A kind that the cluster doesn't have yet has no resource name. It isn't applied before it has one.
+			return IdentifierOf(m) == id || (m.Resource == "" && m.Group == id.Group && m.Name == id.Name)
+		}) {
+			continue
+		}
+		for _, m := range metas {
+			if m.Resource == "" || int(m.Ordinal) >= len(manifests) || FindExpectedOwner(m, configs) != nil {
+				continue
+			}
+			manifest := &unstructured.Unstructured{}
+			if err := manifest.UnmarshalJSON(manifests[m.Ordinal].Raw); err != nil {
+				continue // It can't be applied.
+			}
+			if manifest.GetAnnotations()[owner.AnnotationKey] == owner.Value {
+				return fmt.Errorf("invalid manifestConfigs: the expectedOwner for %s matches no manifest, and the manifest for %s "+
+					"has its owner annotation but no expectedOwner", formatIdentifier(id), formatIdentifier(IdentifierOf(m)))
+			}
+		}
+	}
+	return nil
+}
+
 // ExpectedOwnerEnabled reports whether the agent checks expected owners for a Work with these configs.
 func ExpectedOwnerEnabled(configs []workapiv1.ManifestConfigOption) bool {
 	return slices.ContainsFunc(configs, func(config workapiv1.ManifestConfigOption) bool { return config.ExpectedOwner != nil }) &&
@@ -118,8 +150,9 @@ func Truncate(s string, limit int) string {
 	return string([]rune(s)[:limit-len(suffix)]) + suffix
 }
 
-// ExpectedOwnerHash is a stable digest of an expected owner, short enough for a field manager name.
-func ExpectedOwnerHash(owner workapiv1.ExpectedOwner) string {
-	h := sha256.Sum256([]byte(owner.AnnotationKey + "=" + owner.Value))
+// ExpectedOwnerHash is a stable digest of an expected owner and the field manager that applies for it, short enough
+// for a field manager name.
+func ExpectedOwnerHash(owner workapiv1.ExpectedOwner, fieldManager string) string {
+	h := sha256.Sum256([]byte(owner.AnnotationKey + "=" + owner.Value + "\n" + fieldManager))
 	return hex.EncodeToString(h[:16])
 }

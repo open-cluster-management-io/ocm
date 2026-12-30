@@ -26,7 +26,7 @@ type ownerChecker struct {
 func newOwnerChecker(manifestWork *workapiv1.ManifestWork) *ownerChecker {
 	configs := manifestWork.Spec.ManifestConfigs
 	enabled := helper.ExpectedOwnerEnabled(configs)
-	invalid := enabled && helper.ValidateExpectedOwners(configs) != nil
+	invalid := enabled && (helper.ValidateExpectedOwners(configs) != nil || targetsRejected(manifestWork))
 	checker := &ownerChecker{enabled: enabled, configs: configs, invalid: invalid, failed: invalid}
 	if enabled && !invalid {
 		// A conflict stays until the apply controller resolves it, even if the live object is gone or can't be read.
@@ -35,11 +35,24 @@ func newOwnerChecker(manifestWork *workapiv1.ManifestWork) *ownerChecker {
 	return checker
 }
 
-// hasConflict reports whether the apply controller found another owner for the manifest.
+// targetsRejected reports whether the apply controller rejected the work because an expectedOwner misses its manifest.
+// Until this generation was applied, the manifests in the status don't belong to the configs in the spec.
+func targetsRejected(manifestWork *workapiv1.ManifestWork) bool {
+	applied := meta.FindStatusCondition(manifestWork.Status.Conditions, workapiv1.WorkApplied)
+	if applied == nil || applied.ObservedGeneration != manifestWork.Generation {
+		return false
+	}
+	manifests := manifestWork.Status.ResourceStatus.Manifests
+	metas := make([]workapiv1.ManifestResourceMeta, 0, len(manifests))
+	for _, manifest := range manifests {
+		metas = append(metas, manifest.ResourceMeta)
+	}
+	return helper.ValidateExpectedOwnerTargets(manifestWork.Spec.ManifestConfigs, manifestWork.Spec.Workload.Manifests, metas) != nil
+}
+
+// hasConflict reports whether the apply controller found another owner for the manifest and didn't apply it since.
 func (o *ownerChecker) hasConflict(manifest workapiv1.ManifestCondition) bool {
-	applied := meta.FindStatusCondition(manifest.Conditions, workapiv1.ManifestApplied)
-	return applied != nil && applied.Reason == workapiv1.AppliedManifestHostingResourceConflict &&
-		helper.FindExpectedOwner(manifest.ResourceMeta, o.configs) != nil
+	return o.enabled && conditions.HasOwnerConflict(manifest) && helper.FindExpectedOwner(manifest.ResourceMeta, o.configs) != nil
 }
 
 // checkUnread handles a manifest whose live object is gone or can't be read. If its last read found another owner, the

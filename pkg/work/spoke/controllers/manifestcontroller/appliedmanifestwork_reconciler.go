@@ -51,9 +51,15 @@ func (m *appliedManifestWorkReconciler) reconcile(
 	}
 
 	checksOwners := helper.ExpectedOwnerEnabled(manifestWork.Spec.ManifestConfigs)
-	if checksOwners && helper.ValidateExpectedOwners(manifestWork.Spec.ManifestConfigs) != nil {
-		// Nothing of this Work was applied. Keep tracking everything, including what the spec no longer has.
-		return manifestWork, appliedManifestWork, results, nil
+	if checksOwners {
+		metas := make([]workapiv1.ManifestResourceMeta, 0, len(results))
+		for _, result := range results {
+			metas = append(metas, result.resourceMeta)
+		}
+		if validateExpectedOwners(manifestWork.Spec, metas) != nil {
+			// Nothing of this Work was applied. Keep tracking everything, including what the spec no longer has.
+			return manifestWork, appliedManifestWork, results, nil
+		}
 	}
 
 	// get the latest applied resources from the manifests in resource status. We get this from status instead of

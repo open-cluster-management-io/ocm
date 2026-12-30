@@ -7,19 +7,49 @@ import (
 	"fmt"
 	"slices"
 
+	"k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/util/retry"
 
 	workv1client "open-cluster-management.io/api/client/work/clientset/versioned/typed/work/v1"
 	workapiv1 "open-cluster-management.io/api/work/v1"
 
 	"open-cluster-management.io/ocm/pkg/work/helper"
 	"open-cluster-management.io/ocm/pkg/work/spoke/apply"
+	"open-cluster-management.io/ocm/pkg/work/spoke/conditions"
 )
 
 // errTrackingNotSaved means that the AppliedManifestWork status on the cluster is behind this sync, so the
 // ManifestWork status must not be published yet.
 var errTrackingNotSaved = errors.New("failed to save the applied resources")
+
+// validateExpectedOwners rejects a Work whose expectedOwner configs can't be applied safely to its manifests.
+func validateExpectedOwners(spec workapiv1.ManifestWorkSpec, metas []workapiv1.ManifestResourceMeta) error {
+	if err := helper.ValidateExpectedOwners(spec.ManifestConfigs); err != nil {
+		return err
+	}
+	return helper.ValidateExpectedOwnerTargets(spec.ManifestConfigs, spec.Workload.Manifests, metas)
+}
+
+// ownerChanged reports whether the status controller read a new owner that the last apply didn't see: a resource was
+// taken over, a conflict was resolved, or a completion was taken back.
+func ownerChanged(oldWork, newWork *workapiv1.ManifestWork) bool {
+	if meta.IsStatusConditionTrue(oldWork.Status.Conditions, workapiv1.WorkComplete) &&
+		!meta.IsStatusConditionTrue(newWork.Status.Conditions, workapiv1.WorkComplete) {
+		return true
+	}
+	return slices.ContainsFunc(newWork.Status.ResourceStatus.Manifests, func(manifest workapiv1.ManifestCondition) bool {
+		unverified := conditions.IsStatusUnverified(manifest)
+		if unverified == conditions.HasOwnerConflict(manifest) {
+			return false
+		}
+		old := helper.FindManifestCondition(manifest.ResourceMeta, oldWork.Status.ResourceStatus.Manifests)
+		return old != nil && conditions.IsStatusUnverified(*old) != unverified
+	})
+}
 
 // expectedOwnerRecord tracks one resource with an expectedOwner in the status of the AppliedManifestWork that
 // the sync reconciles. An owner is recorded only here, together with the UID it was verified for.
@@ -71,18 +101,44 @@ func (r *expectedOwnerRecord) Acquire(uid types.UID) {
 }
 
 func (r *expectedOwnerRecord) SaveAdoption(ctx context.Context, uid types.UID) error {
+	// UndoAdoption must not remove the record of an earlier adoption, so the copy of this sync has to be current.
+	current, err := r.client.Get(ctx, r.appliedWork.Name, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("%w: %v", errTrackingNotSaved, err)
+	}
+	if current.UID != r.appliedWork.UID || current.ResourceVersion != r.appliedWork.ResourceVersion {
+		return fmt.Errorf("%w: AppliedManifestWork %s was changed since it was read", errTrackingNotSaved, current.Name)
+	}
 	r.previous = slices.Clone(r.appliedWork.Status.AppliedResources)
 	r.Acquire(uid)
-	err := r.save(ctx)
-	if err != nil {
-		r.appliedWork.Status.AppliedResources = r.previous
+	if err := r.save(ctx); err != nil {
+		// The save can be stored although it failed.
+		return errors.Join(err, r.UndoAdoption(ctx))
 	}
-	return err
+	return nil
 }
 
+// UndoAdoption retries, because a record that stays would report the Namespace as a conflict on every later sync.
 func (r *expectedOwnerRecord) UndoAdoption(ctx context.Context) error {
+	adopted := r.appliedWork.Status.AppliedResources
 	r.appliedWork.Status.AppliedResources = r.previous
-	return r.save(ctx)
+	undoErr := errTrackingNotSaved
+	if err := wait.ExponentialBackoffWithContext(ctx, retry.DefaultBackoff, func(ctx context.Context) (bool, error) {
+		current, err := r.client.Get(ctx, r.appliedWork.Name, metav1.GetOptions{})
+		if err != nil {
+			undoErr = fmt.Errorf("%w: %v", errTrackingNotSaved, err)
+			return false, nil
+		}
+		if current.UID != r.appliedWork.UID || !equality.Semantic.DeepEqual(current.Status.AppliedResources, adopted) {
+			return true, nil // The adoption is not stored.
+		}
+		r.appliedWork.ResourceVersion = current.ResourceVersion
+		undoErr = r.save(ctx)
+		return undoErr == nil, nil
+	}); err != nil {
+		return undoErr
+	}
+	return nil
 }
 
 // save writes the applied resources, bound to the resourceVersion they were read at, so an adoption is never

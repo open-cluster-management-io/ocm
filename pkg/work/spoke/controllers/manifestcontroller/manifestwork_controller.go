@@ -2,7 +2,6 @@ package manifestcontroller
 
 import (
 	"context"
-	stderrors "errors"
 	"fmt"
 	"time"
 
@@ -172,20 +171,16 @@ func (m *ManifestWorkController) sync(ctx context.Context, controllerContext fac
 	}
 
 	checksOwners := helper.ExpectedOwnerEnabled(manifestWork.Spec.ManifestConfigs)
-	if checksOwners {
-		// Everything applied for a terminating AppliedManifestWork is garbage collected with it. Wait for a new one.
-		current, err := m.appliedManifestWorkLister.Get(m.appliedManifestWorkName(manifestWork.Name))
-		if err == nil && !current.DeletionTimestamp.IsZero() {
-			logger.V(2).Info("Waiting for the terminating appliedmanifestwork to be removed")
-			controllerContext.Queue().AddAfter(manifestWorkName, terminatingRequeueInterval)
-			return nil
-		}
-	}
-
 	// Apply appliedManifestWork
 	appliedManifestWork, err := m.applyAppliedManifestWork(ctx, manifestWork.Name, m.hubHash, m.agentID, manifestWork.Labels)
 	if err != nil {
 		return err
+	}
+	if checksOwners && !appliedManifestWork.DeletionTimestamp.IsZero() {
+		// Everything applied for a terminating AppliedManifestWork is garbage collected with it. Wait for a new one.
+		logger.V(2).Info("Waiting for the terminating appliedmanifestwork to be removed")
+		controllerContext.Queue().AddAfter(manifestWorkName, terminatingRequeueInterval)
+		return nil
 	}
 	newAppliedManifestWork := appliedManifestWork.DeepCopy()
 
@@ -209,13 +204,13 @@ func (m *ManifestWorkController) sync(ctx context.Context, controllerContext fac
 		// Publish success only after the UIDs and owners behind it are saved. Otherwise a restart could adopt again.
 		_, err = m.appliedManifestWorkPatcher.PatchStatus(
 			ctx, newAppliedManifestWork, newAppliedManifestWork.Status, appliedManifestWork.Status)
-		if err != nil || stderrors.Is(utilerrors.NewAggregate(errs), errTrackingNotSaved) {
+		if err != nil || errors.Is(utilerrors.NewAggregate(errs), errTrackingNotSaved) {
 			return utilerrors.NewAggregate(append(errs, err))
 		}
 	}
 
-	// Update work status. On error, still patch the appliedmanifestwork status below: otherwise a resource
-	// created in this sync is not recorded, and it leaks if the next generation of the work drops it.
+	// Update work status. On error, still patch the appliedmanifestwork status below, unless it is saved already:
+	// otherwise a resource created in this sync is not recorded, and it leaks if the next generation of the work drops it.
 	_, err = m.manifestWorkPatcher.PatchStatus(ctx, manifestWork, manifestWork.Status, oldManifestWork.Status)
 	if err != nil {
 		errs = append(errs, err)
@@ -316,11 +311,9 @@ func onUpdateFunc(queue workqueue.TypedRateLimitingInterface[string]) func(oldOb
 			queue.Add(newWork.GetName())
 			return
 		}
-		// A completed work is not applied again. If the status controller takes the completion back because an
-		// owner changed, apply the work, so the conflict is reported.
-		if helper.ExpectedOwnerEnabled(newWork.Spec.ManifestConfigs) &&
-			meta.IsStatusConditionTrue(oldWork.Status.Conditions, workapiv1.WorkComplete) &&
-			!meta.IsStatusConditionTrue(newWork.Status.Conditions, workapiv1.WorkComplete) {
+		// Apply the work when the status controller finds a changed owner, so a conflict is reported or resolved
+		// without waiting for the next resync.
+		if helper.ExpectedOwnerEnabled(newWork.Spec.ManifestConfigs) && ownerChanged(oldWork, newWork) {
 			queue.Add(newWork.GetName())
 		}
 	}
