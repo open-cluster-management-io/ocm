@@ -34,7 +34,9 @@ rules:
     - "addon-webhook-sa-kubeconfig"
     - "external-hub-kubeconfig"
     - "work-driver-config"
+    {{- if .Values.enableImagePullSecrets }}
     - {{ include "clusterManager.imagePullSecretName" . | quote }}
+    {{- end }}
     - "grpc-server-serving-cert"
     - "placement-debug-serving-cert"
     - "cluster-import-config"
